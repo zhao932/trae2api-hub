@@ -9572,6 +9572,99 @@ def _responses_failed_frame(holder, code, message):
             + json.dumps(data, ensure_ascii=False) + "\n\n").encode("utf-8")
 
 
+def test_account_live(account, model=None):
+    """Run one live request for the panel's account test.
+
+    A test is observational: a model-level 4xx (e.g. 4023 model_unknown) says
+    nothing about account health and must not be written to last_error. Only a
+    real risk refusal updates account state. On success any stale last_error is
+    cleared, which also fixes accounts whose normal traffic is SOLO-only.
+
+    CN defaults to a SOLO model (the transport most CN models actually use);
+    intl defaults to the raw chat transport.
+    """
+    realm = acc_realm(account)
+    model = str(model or "").strip()
+    if not model or model.lower() == "auto":
+        model = "DeepSeek-V4.1-Flash" if realm == "cn" else "gpt-4o"
+    started = time.time()
+    solo_key = _routed_solo_key(model) if realm == "cn" else None
+    transport = "solo" if solo_key else "raw"
+    try:
+        if solo_key:
+            try:
+                result = trae_solo_chat(account, {
+                    "model": model,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "stream": False,
+                    "max_tokens": 32,
+                })
+            except TerminalProviderError as exc:
+                if isinstance(exc, ProviderRisk):
+                    _note_provider_risk(account, exc, model)
+                raise
+            reply = (result.get("content") or result.get("reasoning") or "OK").strip()
+            usage = result.get("usage") or {}
+        else:
+            response, used, _ = open_upstream({
+                "model": model, "max_tokens": 32,
+                "messages": [{"role": "user", "content": "hi"}]},
+                target_realm=realm)
+            with response:
+                try:
+                    chat_obj = aggregate_stream(response, model, None)
+                except ProviderRisk as exc:
+                    # open_upstream already noted HTTP-level risk; an SSE
+                    # envelope surfaces here, so note the account actually used.
+                    _note_provider_risk(used, exc, model)
+                    raise
+            choices = chat_obj.get("choices") or []
+            msg = (choices[0].get("message") or {}) if choices else {}
+            reply = (msg.get("content") or msg.get("reasoning_content") or "OK").strip()
+            usage = chat_obj.get("usage") or {}
+        clear = getattr(account, "clear_error", None)
+        if callable(clear):
+            clear()
+        return {"ok": True, "uid": account.uid, "model": model,
+                "transport": transport,
+                "elapsed_ms": int((time.time() - started) * 1000),
+                "reply": reply[:80], "usage": usage}
+    except TerminalProviderError as exc:
+        # Risk was noted by open_upstream (raw) or the SOLO branch above.
+        return {"ok": False, "uid": account.uid, "model": model,
+                "transport": transport, "status": exc.status,
+                "code": exc.provider_code, "error": exc.detail,
+                "elapsed_ms": int((time.time() - started) * 1000)}
+    except (SoloRequestError, SoloImageError) as exc:
+        return {"ok": False, "uid": account.uid, "model": model,
+                "transport": transport, "status": 400, "error": str(exc),
+                "elapsed_ms": int((time.time() - started) * 1000)}
+    except QuotaBlocked as exc:
+        return {"ok": False, "uid": account.uid, "model": model,
+                "transport": transport, "status": 429,
+                "error": exc.message[:150],
+                "elapsed_ms": int((time.time() - started) * 1000)}
+    except RateLimited as exc:
+        return {"ok": False, "uid": account.uid, "model": model,
+                "transport": transport, "status": 429,
+                "error": "rate limited: %s" % exc.detail[:150],
+                "elapsed_ms": int((time.time() - started) * 1000)}
+    except urllib.error.HTTPError as exc:
+        try:
+            detail = exc.read(400).decode("utf-8", "replace")
+        except Exception:
+            detail = ""
+        return {"ok": False, "uid": account.uid, "model": model,
+                "transport": transport, "status": exc.code,
+                "error": "HTTP %d: %s" % (exc.code, detail[:150]),
+                "elapsed_ms": int((time.time() - started) * 1000)}
+    except Exception as exc:
+        return {"ok": False, "uid": account.uid, "model": model,
+                "transport": transport, "status": 500,
+                "error": str(exc)[:300],
+                "elapsed_ms": int((time.time() - started) * 1000)}
+
+
 # ---------------------------------------------------------------------------
 # HTTP layer
 # ---------------------------------------------------------------------------
@@ -10174,30 +10267,7 @@ class Handler(BaseHTTPRequestHandler):
         return self._error(404, "not found")
 
     def _admin_test_account(self, account):
-        realm = acc_realm(account)
-        model = _probe_model_for_realm(realm)
-        solo_key = _routed_solo_key(model) if realm == "cn" else None
-        started = time.time()
-        try:
-            opener = partial(open_upstream, solo_model=solo_key) if solo_key \
-                else open_upstream
-            response, used, _ = opener({"model": model, "max_tokens": 32,
-                "messages": [{"role": "user", "content": "hi"}]},
-                target_realm=realm)
-            holder = {"solo_model": solo_key} if solo_key else None
-            with response:
-                try:
-                    aggregate_stream(response, model, None, holder=holder)
-                except TerminalProviderError as exc:
-                    _note_provider_terminal(used, exc, model)
-                    raise
-            return {"ok": True, "model": model, "elapsed_ms": int((time.time()-started)*1000)}
-        except TerminalProviderError as exc:
-            return {"ok": False, "model": model, "status": exc.status,
-                    "code": exc.provider_code, "error": exc.detail}
-        except Exception as error:
-            detail = str(error)
-            return {"ok": False, "model": model, "error": detail[:300]}
+        return test_account_live(account)
 
     def _handle_admin(self, path, payload):
         if not isinstance(payload, dict):
@@ -11293,6 +11363,11 @@ class Handler(BaseHTTPRequestHandler):
             record_error(model, 502, str(exc)[:200],
                          elapsed_ms=int((time.monotonic()-started)*1000))
             return self._error(502, "Trae SOLO upstream failed: %s" % exc, "upstream_error")
+        # SOLO success is a real account success: clear any stale last_error
+        # (e.g. an old 4023 from a bad model name) so the panel stops showing it.
+        note_ok = getattr(account, "note_success", None)
+        if callable(note_ok):
+            note_ok(model=model)
         effort_requested = requested_effort(payload)
         effort_sent = normalize_reasoning_effort(
             effort_requested, catalog_meta_for(model, "cn"))[0]
@@ -11695,82 +11770,19 @@ class Handler(BaseHTTPRequestHandler):
             account = POOL.get(uid)
             if not account:
                 return self._error(404, "no such account")
-            realm = acc_realm(account)
-            test_model = payload.get("model") or "auto"
-            if str(test_model).strip().lower() == "auto":
-                # `auto` is not a real upstream model; take one from the catalog.
-                test_model = _probe_model_for_realm(realm)
-            # CN chat models are served by SOLO; without solo_model the probe
-            # hits raw_chat and comes back 4023/400 even for a healthy account.
-            solo_key = _routed_solo_key(test_model) if realm == "cn" else None
-            test_payload = {
-                "model": test_model,
-                "messages": [{"role": "user", "content": "hi"}],
-                "stream": False,
-            }
-            t0 = time.time()
-            try:
-                opener = partial(open_upstream, solo_model=solo_key) if solo_key \
-                    else open_upstream
-                resp, acc, _ = opener(test_payload, target_realm=realm)
-                holder = {"solo_model": solo_key} if solo_key else None
-                with resp:
-                    try:
-                        chat_obj = aggregate_stream(resp, test_model, None,
-                                                    holder=holder)
-                    except TerminalProviderError as exc:
-                        _note_provider_terminal(acc, exc, test_model)
-                        raise
-                wall_ms = int((time.time() - t0) * 1000)
-                choices = chat_obj.get("choices") or []
-                msg = (choices[0].get("message") or {}) if choices else {}
-                reply_text = (msg.get("content") or msg.get("reasoning_content")
-                              or "OK").strip()
-                if len(reply_text) > 80:
-                    reply_text = reply_text[:77] + "..."
-                account.clear_error()
-                log("account test: uid=%s model=%s wall=%dms ok=True"
-                    % (account.uid[:8], test_model, wall_ms), tag="accounts")
-                return self._json(200, {"ok": True, "uid": account.uid,
-                                        "model": test_model,
-                                        "elapsed_ms": wall_ms,
-                                        "reply": reply_text})
-            except TerminalProviderError as exc:
-                return self._json(200, {"ok": False, "uid": account.uid,
-                                        "status": exc.status, "code": exc.provider_code,
-                                        "error": exc.detail,
-                                        "elapsed_ms": int((time.time() - t0) * 1000)})
-            except RateLimited as exc:
-                wall_ms = int((time.time() - t0) * 1000)
-                return self._json(200, {"ok": False, "uid": account.uid,
-                                        "status": 429,
-                                        "error": "rate limited: %s" % exc.detail[:150],
-                                        "elapsed_ms": wall_ms})
-            except urllib.error.HTTPError as exc:
-                wall_ms = int((time.time() - t0) * 1000)
-                try:
-                    detail = exc.read(400).decode("utf-8", "replace")
-                except Exception:
-                    detail = ""
-                account.note_error("HTTP %d: %s" % (exc.code, detail[:80]),
-                                   cooldown=60)
-                log("account test: uid=%s model=%s wall=%dms error=%d"
-                    % (account.uid[:8], test_model, wall_ms, exc.code),
-                    level="WARN", tag="accounts")
-                return self._json(200, {"ok": False, "uid": account.uid,
-                                        "status": exc.code,
-                                        "error": "HTTP %d: %s"
-                                        % (exc.code, detail[:150]),
-                                        "elapsed_ms": wall_ms})
-            except Exception as exc:
-                wall_ms = int((time.time() - t0) * 1000)
-                account.note_error(str(exc)[:80], cooldown=60)
-                log("account test: uid=%s model=%s wall=%dms exc=%s"
-                    % (account.uid[:8], test_model, wall_ms, exc),
-                    level="WARN", tag="accounts")
-                return self._json(200, {"ok": False, "uid": account.uid,
-                                        "status": 500, "error": str(exc),
-                                        "elapsed_ms": wall_ms})
+            # Local patch 792e199 keeps a test observational: a model-level 4xx
+            # says nothing about account health, so it must not be written to
+            # last_error; a success clears any stale error. Upstream's #25 fixed
+            # the *other* half of the same bug -- a hardcoded probe model that
+            # upstream had retired made every test return 400. `test_account_live`
+            # resolves the CN default through the SOLO router so the name is a
+            # model the account can actually serve (see its docstring).
+            result = test_account_live(account, payload.get("model"))
+            log("account test: uid=%s model=%s transport=%s wall=%dms ok=%s"
+                % (account.uid[:8], result.get("model"), result.get("transport"),
+                   result.get("elapsed_ms") or 0, bool(result.get("ok"))),
+                level=None if result.get("ok") else "WARN", tag="accounts")
+            return self._json(200, result)
         if path == "/accounts/set":
             uid = payload.get("uid")
             if not uid:
