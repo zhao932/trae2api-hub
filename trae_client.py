@@ -1444,6 +1444,19 @@ PATH_CHECKIN_STATUS = "/trae/api/v2/ug/checkin_credits/status"
 PATH_CHECKIN_CLAIM = "/trae/api/v2/ug/checkin_credits/claim"
 
 
+def _checkin_identity(account):
+    """OAuth 账号的 device_id/machine_id 是登录会话随机生成的，签到接口对它只回
+    code=0 而不记账（面板永远显示未签到）。签到改用 UID 派生的稳定设备身份；
+    token 刷新与聊天请求仍保留 OAuth 设备，不动。
+    """
+    account = _as_mapping(account)
+    if str(account.get("source") or "").strip().lower() == "oauth":
+        account = dict(account)
+        account.pop("device_id", None)
+        account.pop("machine_id", None)
+    return account
+
+
 def _checkin_req_source(realm):
     """客户端：国内版 1、国际版 2（main.js li(this.P)?2:1）。"""
     return 2 if normalize_realm(realm) == "intl" else 1
@@ -1458,7 +1471,7 @@ def checkin_status(account, realm=None, timeout=30):
 
     INTL 返回 404/业务错误；本函数如实抛 UpstreamError，不伪造状态。
     """
-    account = _as_mapping(account)
+    account = _checkin_identity(account)
     realm = normalize_realm(realm or realm_of(account))
     body = {"req_source": _checkin_req_source(realm)}
     data = request_json(account, realm, PATH_CHECKIN_STATUS, body, base="ug",
@@ -1482,7 +1495,7 @@ def claim_checkin(account, realm=None, timeout=30, confirm_delay=None, attempts=
     幂等：已签到直接返回 already=True，不重复领取；领取后再查一次状态，
     用 credits 差额计算真实到账，绝不把「接口 200」当成「已到账」。
     """
-    account = _as_mapping(account)
+    account = _checkin_identity(account)
     realm = normalize_realm(realm or realm_of(account))
     observed_at = time.time()
     before = checkin_status(account, realm, timeout=timeout)

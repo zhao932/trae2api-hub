@@ -1715,6 +1715,22 @@ def account_credit_view(account):
     }
 
 
+def _raw_entitlement_usable(raw):
+    """Same shape check as trae_tasks._entitlement_has_snapshot()."""
+    if not isinstance(raw, dict):
+        return False
+    ent_usage = raw.get("ent_usage", raw.get("entUsage"))
+    if isinstance(ent_usage, dict) and ent_usage:
+        if any(key in ent_usage for key in ("total_balance", "balance_summary",
+                                            "user_entitlement_pack_list",
+                                            "usage_summary")):
+            return True
+    pay_status = raw.get("pay_status", raw.get("payStatus"))
+    if isinstance(pay_status, dict) and pay_status.get("plan"):
+        return True
+    return False
+
+
 def account_fetch_credits(account):
     """Refresh upstream usage/entitlement + CN check-in credits, then persist.
 
@@ -1752,7 +1768,7 @@ def account_fetch_credits(account):
                     errors.append("checkin_status: %s" % str(exc)[:160])
     if isinstance(raw_usage, dict):
         account.usage = raw_usage
-    if isinstance(raw_ent, dict):
+    if isinstance(raw_ent, dict) and _raw_entitlement_usable(raw_ent):
         account.entitlement = raw_ent
     account.usage_updated_at = time.time()
     try:

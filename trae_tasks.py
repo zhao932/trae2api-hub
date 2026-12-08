@@ -1131,6 +1131,28 @@ def _first_number(roots, names):
     return 0
 
 
+def _entitlement_has_snapshot(raw):
+    """True when a raw entitlement payload carries a usable balance/plan.
+
+    A failed pay fetch can still return ``{"ent_usage": {}, "errors": [...]}``;
+    persisting that over the last good snapshot makes the account look like it
+    has no quota.  Only treat a payload as usable when the expected fields are
+    actually present.
+    """
+    if not isinstance(raw, dict):
+        return False
+    ent_usage = raw.get("ent_usage", raw.get("entUsage"))
+    if isinstance(ent_usage, dict) and ent_usage:
+        if any(key in ent_usage for key in ("total_balance", "balance_summary",
+                                            "user_entitlement_pack_list",
+                                            "usage_summary")):
+            return True
+    pay_status = raw.get("pay_status", raw.get("payStatus"))
+    if isinstance(pay_status, dict) and pay_status.get("plan"):
+        return True
+    return False
+
+
 def _digest_entitlement(payload, source=""):
     """归一化权益 payload。
 
@@ -1150,7 +1172,7 @@ def _digest_entitlement(payload, source=""):
     if isinstance(payload, dict):
         ent_usage = payload.get("ent_usage", payload.get("entUsage"))
         pay_status = payload.get("pay_status", payload.get("payStatus"))
-    if ent_usage is None and pay_status is None and errors:
+    if not ent_usage and not pay_status and errors:
         summary = _errors_summary(errors) or "权益接口全部失败"
         return {"ok": False, "source": source, "error": summary,
                 "errors": summary,
@@ -1177,7 +1199,8 @@ def _digest_entitlement(payload, source=""):
                     normalized["name"] = normalized["name"] or str(key)[:80]
                     benefits.append(normalized)
     remain = _first_number(roots, ("remain", "remaining", "balance",
-                                   "credits", "credit", "quota_remain"))
+                                   "credits", "credit", "quota_remain",
+                                   "totalbalance"))
     total = _first_number(roots, ("total", "size", "quota", "total_quota",
                                   "limit"))
     if not remain and benefits:
@@ -1663,11 +1686,14 @@ def task_usage_refresh(pool=None, accounts=None, trigger="manual", realm=None,
                        if isinstance(raw_entitlement, dict) and raw_entitlement
                        else None)
         if callable(setter) and (persist_usage or persist_ent):
-            try:
-                setter(usage=persist_usage, entitlement=persist_ent,
-                       persist=True)
-            except Exception as exc:
-                errors.append("set_usage: %s" % _scrub(exc, 160))
+            if persist_ent and not _entitlement_has_snapshot(persist_ent):
+                persist_ent = None
+            if persist_usage or persist_ent:
+                try:
+                    setter(usage=persist_usage, entitlement=persist_ent,
+                           persist=True)
+                except Exception as exc:
+                    errors.append("set_usage: %s" % _scrub(exc, 160))
         snapshot = {
             "uid": _uid_of(account),
             "nickname": name,
@@ -2359,6 +2385,14 @@ def _build_summary(accounts, state, mode=None, realm=None):
         uid = _uid_of(account)
         snapshot = snapshots.get(uid) or {}
         credits = snapshot.get("credits") or _credits_digest(account)
+        if (credits.get("unknown") or credits.get("quota_known") is False
+                or not credits.get("ok")):
+            # 任务快照可能早于当前 pay 载荷；账号自身的权益与账号行同源，
+            # 优先用它，别把账号判成「未知」而排除在合计之外。
+            fallback = _credits_digest(account)
+            if (fallback.get("ok") and not fallback.get("unknown")
+                    and fallback.get("quota_known")):
+                credits = fallback
         if (credits.get("unknown") or credits.get("quota_known") is False
                 or not credits.get("ok")):
             unknown_uids.append(uid)
