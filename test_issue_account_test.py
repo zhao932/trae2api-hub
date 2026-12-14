@@ -35,7 +35,9 @@ class AccountTest(unittest.TestCase):
             result = P.test_account_live(account)
         self.assertTrue(result["ok"])
         self.assertEqual(result["transport"], "solo")
-        self.assertEqual(result["model"], "DeepSeek-V4.1-Flash")
+        # The merged behaviour prefers a catalog model the SOLO router serves,
+        # instead of the old hardcoded name that upstream could retire (#25).
+        self.assertIsNotNone(P._routed_solo_key(result["model"]))
         self.assertEqual(account.last_error, "")
         solo.assert_called_once()
 
@@ -44,7 +46,7 @@ class AccountTest(unittest.TestCase):
         with patch.object(P, "trae_solo_chat", return_value=solo_ok()) as solo:
             result = P.test_account_live(account, "auto")
         self.assertTrue(result["ok"])
-        self.assertEqual(result["model"], "DeepSeek-V4.1-Flash")
+        self.assertIsNotNone(P._routed_solo_key(result["model"]))
         self.assertEqual(result["transport"], "solo")
         solo.assert_called_once()
 

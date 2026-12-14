@@ -43,7 +43,7 @@ class AccountTestRoute(unittest.TestCase):
             setattr(handler, "result", (code, {"error": message}))
         return handler
 
-    def probe(self, realm, model):
+    def probe(self, realm, model, solo_result=None):
         calls = {}
 
         def opener(payload, **kwargs):
@@ -51,48 +51,60 @@ class AccountTestRoute(unittest.TestCase):
             calls["kwargs"] = kwargs
             return _Resp(), SimpleNamespace(uid="fixture", clear_error=lambda: None), b"{}"
 
+        def solo(account, payload, **kwargs):
+            calls["solo_payload"] = payload
+            calls["solo_kwargs"] = kwargs
+            return solo_result or {"content": "ok", "reasoning": "",
+                                   "tool_calls": [], "finish_reason": "stop",
+                                   "usage": {"total_tokens": 1}}
+
         account = SimpleNamespace(uid="fixture", realm=realm,
                                   clear_error=lambda: calls.setdefault("cleared", True),
                                   note_error=lambda *a, **k: calls.setdefault("noted", True))
         pool = SimpleNamespace(get=lambda uid: account)
         handler = self.handler()
         with patch.object(P, "POOL", pool), patch.object(P, "open_upstream", opener), \
+                patch.object(P, "trae_solo_chat", solo), \
                 patch.object(P, "aggregate_stream",
                              return_value={"choices": [{"message": {"content": "ok"}}]}), \
                 patch.object(P, "acc_realm", lambda a: realm), \
                 patch.object(P, "_probe_model_for_realm", return_value=model), \
                 patch.object(P, "log"):
             handler._handle_accounts("/accounts/test", {"uid": "fixture"})
+        # The merged route is `test_account_live`: CN models are dispatched through
+        # the SOLO transport, intl models stay on raw chat.
+        calls["prompt"] = "solo" if "solo_payload" in calls else "raw"
         return handler, calls
 
     def test_cn_solo_model_is_probed_through_solo(self):
         handler, calls = self.probe("cn", "Doubao-Seed-Code")
-        self.assertEqual(calls["kwargs"].get("solo_model"), "Doubao-Seed-Code")
-        self.assertEqual(calls["kwargs"].get("target_realm"), "cn")
-        self.assertEqual(calls["payload"]["model"], "Doubao-Seed-Code")
+        self.assertEqual(calls["prompt"], "solo")
+        self.assertEqual(calls["solo_payload"]["model"], "Doubao-Seed-Code")
         self.assertEqual(handler.result[0], 200)
         self.assertTrue(handler.result[1]["ok"])
+        self.assertEqual(handler.result[1]["transport"], "solo")
 
     def test_intl_model_stays_on_the_raw_transport(self):
         handler, calls = self.probe("intl", "gemini-2.5-pro-latest")
+        self.assertEqual(calls["prompt"], "raw")
         self.assertIsNone(calls["kwargs"].get("solo_model"))
         self.assertEqual(calls["kwargs"].get("target_realm"), "intl")
         self.assertEqual(handler.result[0], 200)
+        self.assertEqual(handler.result[1]["transport"], "raw")
 
     def test_auto_model_is_replaced_by_a_catalog_model(self):
         handler = self.handler()
         calls = {}
 
-        def opener(payload, **kwargs):
+        def solo(account, payload, **kwargs):
             calls["payload"] = payload
-            return _Resp(), SimpleNamespace(uid="fixture", clear_error=lambda: None), b"{}"
+            return {"content": "ok", "reasoning": "", "tool_calls": [],
+                    "finish_reason": "stop", "usage": {"total_tokens": 1}}
 
         account = SimpleNamespace(uid="fixture", realm="cn", clear_error=lambda: None,
                                   note_error=lambda *a, **k: None)
         with patch.object(P, "POOL", SimpleNamespace(get=lambda uid: account)), \
-                patch.object(P, "open_upstream", opener), \
-                patch.object(P, "aggregate_stream",
-                             return_value={"choices": [{"message": {"content": "ok"}}]}), \
+                patch.object(P, "trae_solo_chat", solo), \
                 patch.object(P, "acc_realm", lambda a: "cn"), \
                 patch.object(P, "fetch_models", return_value=[("kimi-k3", {})]), \
                 patch.object(P, "log"):

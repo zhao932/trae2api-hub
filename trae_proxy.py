@@ -1670,49 +1670,14 @@ SYSTEM_PROMPT = DEFAULT_SYSTEM_PROMPT
 
 
 def account_credit_view(account):
-    """Normalize plan + check-in credits + quota for dashboard/API."""
-    ent = getattr(account, "entitlement", None) or {}
-    usage = ent.get("ent_usage") if isinstance(ent.get("ent_usage"), dict) else {}
-    packs = usage.get("user_entitlement_pack_list") or []
-    pack = {}
-    if isinstance(packs, list):
-        for item in packs:
-            if isinstance(item, dict):
-                pack = item
-                break
-    plan = str(pack.get("display_desc") or "")
-    quota = pack.get("quota") if isinstance(pack.get("quota"), dict) else {}
-    used = pack.get("usage") if isinstance(pack.get("usage"), dict) else {}
-    summary = usage.get("usage_summary") if isinstance(usage.get("usage_summary"), dict) else {}
-    try:
-        if summary.get("total_amount") is not None:
-            limit = float(summary.get("total_amount") or 0)
-            consumed = float(summary.get("consumed_amount") or 0)
-        else:
-            limit = int(quota.get("advanced_model_request_limit") or 0)
-            consumed = int(used.get("advanced_model_request_usage") or 0)
-    except (TypeError, ValueError):
-        limit, consumed = 0, 0
-    remain = max(0, limit - consumed)
-    if isinstance(remain, float):
-        remain = round(remain, 2)
-    checkin = trae_accounts._checkin_cache(account)
-    try:
-        checkin_credits = int(checkin.get("credits") or 0)
-    except (TypeError, ValueError):
-        checkin_credits = 0
-    return {
-        "checkin": checkin_credits,
-        "checkin_at": checkin.get("at") or checkin.get("checkin_at") or "",
-        "checked_in": checkin.get("checked_in") is True,
-        "plan": plan,
-        "remain": remain,
-        "limit": limit,
-        "used": consumed,
-        "total": limit,
-        "updated_at": getattr(account, "usage_updated_at", 0) or 0,
-        "source": "entitlement+checkin",
-    }
+    """Normalize plan + check-in credits + quota for dashboard/API.
+
+    Account._credit_view is the single source of truth so /accounts and
+    /accounts/credits always agree on the shape (including `size`). It returns
+    None while a freshly logged-in account has no snapshot yet.
+    """
+    view = trae_accounts.Account._credit_view(account)
+    return dict(view) if isinstance(view, dict) else None
 
 
 def _raw_entitlement_usable(raw):
@@ -1776,7 +1741,8 @@ def account_fetch_credits(account):
     except Exception as exc:
         errors.append("save: %s" % str(exc)[:160])
     view = account_credit_view(account)
-    ok = bool(raw_usage or raw_ent or view.get("checkin") or view.get("plan"))
+    ok = bool(raw_usage or raw_ent
+              or (view and (view.get("checkin") or view.get("plan"))))
     return {"ok": ok, "credits": view, "usage": account.usage,
             "entitlement": account.entitlement,
             "updated_at": account.usage_updated_at,
@@ -1876,9 +1842,11 @@ def credits_summary():
         try:
             view = a._credit_view(a)
         except Exception:
+            view = None
+        if not isinstance(view, dict):
             view = {}
         cred = dict(view)
-        cred["size"] = view.get("limit", 0)
+        cred["size"] = view.get("size", view.get("limit"))
         cred["updated_at"] = view.get("updated_at", 0)
         realm = getattr(a, "realm", "") or ""
         remain = cred.get("remain")
@@ -9572,6 +9540,27 @@ def _responses_failed_frame(holder, code, message):
             + json.dumps(data, ensure_ascii=False) + "\n\n").encode("utf-8")
 
 
+def _probe_solo_model_for_realm(realm):
+    """CN: prefer a catalog model that dispatches through SOLO.
+
+    The #25 failure mode was a hardcoded probe name that upstream later retired,
+    so every account test returned 400. Walk the catalog instead and take the
+    first model the SOLO router actually serves; only fall back to the known-good
+    SOLO default when the catalog is unreadable.
+    """
+    try:
+        for mid, meta in fetch_models(realm) or []:
+            if not mid:
+                continue
+            if isinstance(meta, dict) and meta.get("available") is False:
+                continue
+            if _routed_solo_key(str(mid)):
+                return str(mid)
+    except Exception:
+        pass
+    return "DeepSeek-V4.1-Flash"
+
+
 def test_account_live(account, model=None):
     """Run one live request for the panel's account test.
 
@@ -9586,7 +9575,8 @@ def test_account_live(account, model=None):
     realm = acc_realm(account)
     model = str(model or "").strip()
     if not model or model.lower() == "auto":
-        model = "DeepSeek-V4.1-Flash" if realm == "cn" else "gpt-4o"
+        model = _probe_solo_model_for_realm(realm) if realm == "cn" \
+            else _probe_model_for_realm(realm)
     started = time.time()
     solo_key = _routed_solo_key(model) if realm == "cn" else None
     transport = "solo" if solo_key else "raw"
