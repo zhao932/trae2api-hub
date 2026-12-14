@@ -7719,8 +7719,9 @@ async function loadAccounts(){
     renderAccounts();
     adminSyncGroups(); adminRenderOverview();
     updateUI();
-    // Auto-fetch credits once if not present
-    if(window.ACCOUNTS.length && window.ACCOUNTS.some(a => !a.credits)){
+    // Auto-fetch credits once for accounts that have no snapshot yet. A freshly
+    // logged-in account is unknown (credits=null / no usageUpdatedAt), not 0.
+    if(window.ACCOUNTS.length && window.ACCOUNTS.some(a => !a.credits || !a.usageUpdatedAt)){
       postJSON('/accounts/credits', {}).then(r => {
         window.ACCOUNTS = r.accounts || ACCOUNTS;
         renderAccounts();

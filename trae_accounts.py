@@ -1712,6 +1712,13 @@ class Account(object):
     def _credit_view(account):
         ent = getattr(account, "entitlement", None) or {}
         usage = ent.get("ent_usage") if isinstance(ent.get("ent_usage"), dict) else {}
+        raw_usage = getattr(account, "usage", None)
+        checkin = _checkin_cache(account)
+        # 刚登录、还没拉过权益的账号没有任何快照。返回 None（=未知），
+        # 不要返回 0/0 的“已查询”形状：前端据此判断是否需要首次自动补拉，
+        # 也会把 0 误当成真实余额。
+        if not usage and not raw_usage and not checkin:
+            return None
         packs = usage.get("user_entitlement_pack_list") or []
         pack = next((x for x in packs if isinstance(x, dict)), {}) if isinstance(packs, list) else {}
         quota = pack.get("quota") if isinstance(pack.get("quota"), dict) else {}
@@ -1729,7 +1736,6 @@ class Account(object):
         remain = max(0, limit - consumed)
         if isinstance(remain, float):
             remain = round(remain, 2)
-        checkin = _checkin_cache(account)
         try:
             credits = int(checkin.get("credits") or 0)
         except (TypeError, ValueError):
@@ -1740,10 +1746,13 @@ class Account(object):
             "checked_in": checkin.get("checked_in") is True,
             "plan": str(pack.get("display_desc") or ""),
             "remain": remain,
+            # size 是账号/任务层沿用的总额字段；limit/total 保留给旧调用方。
+            "size": limit,
             "limit": limit,
             "used": consumed,
             "total": limit,
             "updated_at": getattr(account, "usage_updated_at", 0) or 0,
+            "source": "entitlement+checkin",
         }
 
     @staticmethod
@@ -1825,6 +1834,10 @@ class Account(object):
             "usage": self.usage,
             "entitlement": self.entitlement,
             "credits": self._credit_view(self),
+            "creditsUpdatedIso": (time.strftime("%Y-%m-%dT%H:%M:%S%z",
+                                                time.localtime(self.usage_updated_at))
+                                  if self.usage_updated_at else ""),
+            "creditsPending": not bool(self.usage_updated_at),
             "checkedInToday": checkin_state["today"],
             "lastCheckinDate": checkin_state["date"],
             "intlQuota": (self.extra or {}).get("intl_quota"),
