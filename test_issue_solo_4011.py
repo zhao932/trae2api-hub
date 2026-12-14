@@ -201,9 +201,11 @@ class ModelCooldownIsHonoured(SoloRotateFixture):
         account.note_error("Trae 4011: rate limited", code=4011,
                            model=SOLO_KEY, cooldown=60)
 
-        picked = P._pick_account_for_solo("cn", model=SOLO_KEY)
+        picked, occupied = P._pick_and_occupy_for_solo("cn", model=SOLO_KEY)
         self.assertIsNotNone(picked)
         self.assertNotEqual(picked.uid, "acc-a")
+        if occupied:
+            picked.release_inflight()
 
 
 class InflightSlotIsTaken(SoloRotateFixture):
@@ -237,6 +239,97 @@ class InflightSlotIsTaken(SoloRotateFixture):
         self.assertEqual(handler.status, 502, handler.result)
         for account in self.pool.accounts:
             self.assertEqual(account.inflight, 0)
+
+    def test_concurrent_requests_do_not_share_one_account(self):
+        # Selecting and then occupying left a window where two concurrent
+        # requests both picked the same account and both hit the same upstream
+        # rate limit (two 4011 rows for one account in the same second).
+        for account in self.accounts:
+            account.enabled = account.uid == "acc-a"
+        picked = []
+        held = []
+        barrier = threading.Barrier(4)
+        release = threading.Event()
+
+        def worker():
+            barrier.wait()
+            account, occupied = P._pick_and_occupy_for_solo(
+                "cn", model=SOLO_KEY)
+            if account is not None:
+                picked.append(account.uid)
+                if occupied:
+                    # Hold the slot until every worker finished: releasing it
+                    # immediately would let the next thread pick the same
+                    # account again and hide the race the test is about.
+                    held.append(account)
+                    release.wait(2)
+                    account.release_inflight()
+
+        threads = [threading.Thread(target=worker) for _ in range(4)]
+        for thread in threads:
+            thread.start()
+        # Give the workers time to pick; they block on `release` afterwards.
+        deadline = time.monotonic() + 2
+        while len(picked) < 4 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        release.set()
+        for thread in threads:
+            thread.join()
+
+        # max_inflight is 2, so at most two requests may hold the account.
+        self.assertEqual(len(picked), self.pool.max_inflight)
+        self.assertEqual(len(held), self.pool.max_inflight)
+
+    def test_pick_and_occupy_never_exceeds_max_inflight(self):
+        for account in self.accounts:
+            account.enabled = account.uid == "acc-a"
+        held = []
+        for _ in range(4):
+            account, occupied = P._pick_and_occupy_for_solo(
+                "cn", model=SOLO_KEY)
+            if account is not None and occupied:
+                held.append(account)
+        self.assertEqual(len(held), self.pool.max_inflight)
+        for account in held:
+            account.release_inflight()
+
+
+class ErrorRowsAreAttributedToTheAccount(SoloRotateFixture):
+    """Failed SOLO requests must name the account they hit.
+
+    The SOLO failure paths called record_error() without `account=`, so every
+    4011 row landed in the usage log with an empty account. The panel then
+    could not attribute the failure to an account and the per-account traffic
+    view showed "unattributed" instead.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.errors = []
+        P.record_error = lambda model, status, message, **kwargs: \
+            self.errors.append(dict(kwargs, model=model, status=status,
+                                    message=message))
+
+    def test_rate_limit_error_row_carries_the_account(self):
+        self.script = [RATE_LIMIT_FRAME, SUCCESS_FRAME]
+        handler = self.handler()
+        handler._handle_agent_solo(handler.payload)
+
+        self.assertTrue(self.errors)
+        for row in self.errors:
+            self.assertEqual(row.get("account"), self.attempts[0])
+
+    def test_transport_failure_row_carries_the_account(self):
+        def boom(account, body, timeout):
+            self.attempts.append(account.uid)
+            raise RuntimeError("fixture upstream failure")
+
+        with mock.patch.object(P, "_open_solo_chat", side_effect=boom):
+            handler = self.handler()
+            handler._handle_agent_solo(handler.payload)
+
+        self.assertTrue(self.errors)
+        self.assertEqual(self.errors[0].get("account"), self.attempts[0])
 
 
 class NoteErrorSemantics(unittest.TestCase):

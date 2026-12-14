@@ -1448,38 +1448,45 @@ class Account(object):
 
         过期但**有 refresh_token** 的账号仍算可用：真正取号后由调用方
         ensure_fresh() 触发刷新（避免在选号循环里打网络）。
+
+        读取与 note_error 的写入用同一把锁：否则选号可能读到写了一半的
+        cooldown 状态，把刚被限流的账号又放进候选池。
         """
         now = now or _now()
-        if is_enterprise_account(self):
-            return False
-        if not self.enabled or not self.token:
-            return False
-        if self.model_disabled(model):
-            return False
-        if self.model_cooling(model, now=now):
-            return False
-        if self.breaker_until > now or self.cooldown_until > now:
-            return False
-        if self.token_expired(now=now) and not self.refresh_token:
-            return False
-        if self.refresh_expired(now=now):
-            return False
+        with self._lock:
+            if is_enterprise_account(self):
+                return False
+            if not self.enabled or not self.token:
+                return False
+            if self.model_disabled(model):
+                return False
+            if self.model_cooling(model, now=now):
+                return False
+            if self.breaker_until > now or self.cooldown_until > now:
+                return False
+            if self.token_expired(now=now) and not self.refresh_token:
+                return False
+            if self.refresh_expired(now=now):
+                return False
         return True
 
     # -- 失败治理 --------------------------------------------------------
     def note_success(self, model=None):
-        changed = bool(self.fails or self.last_error or self.cooldown_until
-                       or self.breaker_until or self.last_error_at)
-        self.fails = 0
-        self.last_error = ""
-        self.last_error_at = 0
-        self.cooldown_until = 0.0
-        self.breaker_until = 0.0
-        self.last_ok_at = int(_now())
-        if model:
-            self.model_cooldowns.pop(str(model), None)
-        if changed:
-            self.save()
+        # Same lock as note_error: a success must not clear a cooldown that a
+        # concurrent failure is in the middle of writing (or vice versa).
+        with self._lock:
+            changed = bool(self.fails or self.last_error or self.cooldown_until
+                           or self.breaker_until or self.last_error_at)
+            self.fails = 0
+            self.last_error = ""
+            self.last_error_at = 0
+            self.cooldown_until = 0.0
+            self.breaker_until = 0.0
+            self.last_ok_at = int(_now())
+            if model:
+                self.model_cooldowns.pop(str(model), None)
+            if changed:
+                self.save()
         return True
 
     def note_error(self, message, code=None, model=None, cooldown=None,
@@ -1498,57 +1505,66 @@ class Account(object):
         """
         now = _now()
         msg = _scrub_secrets(message, self)[:500]
-        self.fails += 1
-        self.last_error = msg
-        self.last_error_at = int(now)
         code = int(code) if str(code or "").strip().isdigit() else code
 
-        if code in (1001, 401, 403):
-            window = float(breaker if breaker is not None else BREAKER_AUTH)
-            self.breaker_until = max(self.breaker_until, now + window)
-            seconds = window
-        elif code in (4019, 4015):
-            window = float(cooldown if cooldown is not None else (
-                BREAKER_RISK if code == 4019 else COOLDOWN_RATE * 3))
-            self.cooldown_until = max(self.cooldown_until, now + window)
-            seconds = window
-        elif code == 429:
-            window = float(cooldown if cooldown is not None else COOLDOWN_RATE)
-            self.cooldown_until = max(self.cooldown_until, now + window)
-            seconds = window
-        elif code == 4011:
-            # 上游限流：模型级 + 账号级双写。模型级让别的模型仍能用这个号，
-            # 账号级保证「模型名未知」时也不会立刻把同一个号再发上游。
-            window = float(cooldown if cooldown is not None else COOLDOWN_RATE)
-            if model:
-                self.model_cooldowns[str(model)] = max(
-                    self.model_cooldowns.get(str(model), 0.0), now + window)
-            self.cooldown_until = max(self.cooldown_until, now + window)
-            seconds = window
-        elif code == 4023:
-            if model:
-                self.model_cooldowns[str(model)] = now + float(cooldown or 300)
-            seconds = float(cooldown or 0)
-        else:
-            if cooldown is not None:
-                window = float(cooldown)
-            else:
-                window = min(COOLDOWN_CAP, COOLDOWN_BASE * (2 ** min(self.fails - 1, 5)))
-            if window > 0:          # cooldown=0：只记错误时间（刷新退避用），不冻结
+        # The whole state transition runs under the account lock. Without it a
+        # concurrent request can read a half-written cooldown (see the race in
+        # pick(): it filters on ready() while another thread is still writing
+        # cooldown_until), so a just-cooled account can be selected again and
+        # hit the same upstream rate limit a second time. RLock is re-entrant:
+        # save() and the helpers below may take it again.
+        with self._lock:
+            self.fails += 1
+            self.last_error = msg
+            self.last_error_at = int(now)
+
+            if code in (1001, 401, 403):
+                window = float(breaker if breaker is not None else BREAKER_AUTH)
+                self.breaker_until = max(self.breaker_until, now + window)
+                seconds = window
+            elif code in (4019, 4015):
+                window = float(cooldown if cooldown is not None else (
+                    BREAKER_RISK if code == 4019 else COOLDOWN_RATE * 3))
                 self.cooldown_until = max(self.cooldown_until, now + window)
-            seconds = window
-        if persist:
-            self.save()
+                seconds = window
+            elif code == 429:
+                window = float(cooldown if cooldown is not None else COOLDOWN_RATE)
+                self.cooldown_until = max(self.cooldown_until, now + window)
+                seconds = window
+            elif code == 4011:
+                # 上游限流：模型级 + 账号级双写。模型级让别的模型仍能用这个号，
+                # 账号级保证「模型名未知」时也不会立刻把同一个号再发上游。
+                window = float(cooldown if cooldown is not None else COOLDOWN_RATE)
+                if model:
+                    self.model_cooldowns[str(model)] = max(
+                        self.model_cooldowns.get(str(model), 0.0), now + window)
+                self.cooldown_until = max(self.cooldown_until, now + window)
+                seconds = window
+            elif code == 4023:
+                if model:
+                    self.model_cooldowns[str(model)] = now + float(cooldown or 300)
+                seconds = float(cooldown or 0)
+            else:
+                if cooldown is not None:
+                    window = float(cooldown)
+                else:
+                    window = min(COOLDOWN_CAP, COOLDOWN_BASE * (2 ** min(self.fails - 1, 5)))
+                if window > 0:          # cooldown=0：只记错误时间（刷新退避用），不冻结
+                    self.cooldown_until = max(self.cooldown_until, now + window)
+                seconds = window
+            if persist:
+                self.save()
         return seconds
 
     def clear_error(self):
-        self.last_error = ""
-        self.last_error_at = 0
-        self.fails = 0
-        self.cooldown_until = 0.0
-        self.breaker_until = 0.0
-        self.model_cooldowns = {}
-        self.save()
+        with self._lock:
+            self.last_error = ""
+            self.last_error_at = 0
+            self.fails = 0
+            self.cooldown_until = 0.0
+            self.breaker_until = 0.0
+            self.model_cooldowns = {}
+            self.save()
 
     # -- 刷新（委托 trae_client，轮换原子回写）----------------------------
     def refresh_due(self, now=None, ahead=REFRESH_AHEAD):
@@ -2376,6 +2392,58 @@ class AccountPool(object):
                          model=None):
         return self.pick(realm=realm, exclude=exclude, model=model,
                          session_key=session_key)
+
+    def pick_and_occupy(self, realm=None, exclude=None, model=None,
+                        session_key=None, now=None):
+        """选号**并原子地占用一个并发槽**。
+
+        pick() 与调用方随后的 add_inflight() 之间有一个窗口：两个并发请求
+        可能都在对方记账冷却之前选中同一个账号，于是这个账号被同时打两次、
+        连续撞两次上游限流（现场日志里同一个账号同秒出现两条 4011）。
+
+        这里把「过滤候选 → 加权选中 → 占槽」放进同一把池锁里，窗口消失。
+        返回 (account, occupied)：account 为 None 表示没有可用账号；
+        occupied 为 False 表示调用方需要自己占槽（例如测试替身没有
+        add_inflight）。调用方必须用 release_inflight() 归还槽位。
+        """
+        now = now or _now()
+        exclude = set(exclude or ())
+        with self._lock:
+            chosen = self._pick_core(realm=realm, exclude=exclude, model=model,
+                                     session_key=session_key, now=now)
+            if chosen is None:
+                return None, False
+            occupied = False
+            if hasattr(chosen, "add_inflight"):
+                try:
+                    chosen.add_inflight()
+                    occupied = True
+                except Exception:
+                    occupied = False
+            return self._apply_egress(chosen), occupied
+
+    def _pick_core(self, realm=None, exclude=None, model=None,
+                   session_key=None, now=None):
+        """选号核心（调用方必须已持有池锁）。"""
+        if session_key:
+            bound = self.affinity.get(session_key)
+            if bound and bound not in exclude:
+                account = self.get(bound)
+                if account and account.ready(model=model, now=now) \
+                        and (not realm or account.realm == realm):
+                    if not self._saturated(account):
+                        return account
+                    # 粘性账号已饱和：解绑，交给正常路由（避免死锁在同一号）
+                    self.affinity.unbind(session_key)
+        pool = [a for a in self.by_realm(realm)
+                if a.uid not in exclude and a.ready(model=model, now=now)
+                and not self._saturated(a)]
+        if not pool:
+            return None
+        chosen = self._weighted_pick(pool)
+        if chosen is not None and session_key:
+            self.affinity.bind(session_key, chosen.uid)
+        return chosen
 
     # -- 刷新 ------------------------------------------------------------
     def refresh_account(self, uid, client=None, force=True):

@@ -7381,8 +7381,34 @@ class _SoloRotate(Exception):
         self.exc = exc
 
 
-def _pick_account_for_solo(realm, model=None, session_key=None, exclude=None):
-    """Pick a CN account for the SOLO transport, mirroring the raw chat path.
+def _normalize_pick_result(value):
+    """Normalise a picker's return value into (account, occupied).
+
+    A real pool returns the (account, occupied) pair. Test doubles and older
+    integrations may return the account alone, or something that is not a
+    tuple at all (a Mock auto-attribute, for instance). Unpack defensively so
+    a pool that does not implement the atomic picker degrades to the plain
+    "pick then occupy" path instead of crashing the request.
+    """
+    if value is None:
+        return None, False
+    if isinstance(value, tuple) and len(value) == 2:
+        account, occupied = value
+        if account is None:
+            return None, False
+        return account, bool(occupied)
+    # A bare account object (the historical pick() shape). A Mock auto-attribute
+    # answers every hasattr() — check for the concrete fields a real account
+    # carries so a stub cannot masquerade as an account.
+    if isinstance(value, str):
+        return None, False
+    if hasattr(value, "uid") and hasattr(value, "realm"):
+        return value, False
+    return None, False
+
+
+def _pick_and_occupy_for_solo(realm, model=None, session_key=None, exclude=None):
+    """Pick a CN account for SOLO and occupy its inflight slot atomically.
 
     The SOLO path used to call ``POOL.pick(realm=..., session_key=...)`` with
     three defects that the raw path never had:
@@ -7394,21 +7420,53 @@ def _pick_account_for_solo(realm, model=None, session_key=None, exclude=None):
       3. No inflight slot was taken, so ``max_inflight`` was dead code for
          SOLO and one account could absorb unlimited concurrent requests.
 
-    ``pick`` is called defensively: older test doubles and integrations
-    expose a narrower ``pick(realm=...)`` signature, so a TypeError falls
-    back to the historical call shape rather than breaking the request.
+    On top of that, selecting and then occupying left a window in which two
+    concurrent requests could both select the same account before either of
+    them recorded the rate limit. ``pick_and_occupy`` closes that window.
+
+    The pool is called defensively: older test doubles and integrations
+    expose a narrower surface, so a missing method falls back to the
+    historical ``pick`` shape rather than breaking the request.
+
+    Returns (account, occupied).
     """
     if not POOL:
-        return None
+        return None, False
     exclude = set(exclude or ())
+    picker = getattr(POOL, "pick_and_occupy", None)
+    if callable(picker):
+        for attempt in (
+                lambda: picker(realm=realm, model=model,
+                               session_key=session_key, exclude=exclude),
+                lambda: picker(realm=realm, session_key=session_key,
+                               exclude=exclude)):
+            try:
+                value = attempt()
+            except TypeError:
+                continue
+            account, occupied = _normalize_pick_result(value)
+            if account is not None:
+                return account, occupied
+    # Fallback for pools without the atomic picker: pick, then occupy.
+    account = None
     try:
-        return POOL.pick(realm=realm, model=model, session_key=session_key,
-                         exclude=exclude)
+        account = POOL.pick(realm=realm, model=model, session_key=session_key,
+                            exclude=exclude)
     except TypeError:
         try:
-            return POOL.pick(realm=realm, session_key=session_key)
+            account = POOL.pick(realm=realm, session_key=session_key)
         except TypeError:
-            return POOL.pick(realm=realm)
+            account = POOL.pick(realm=realm)
+    if account is None:
+        return None, False
+    occupied = False
+    if hasattr(account, "add_inflight"):
+        try:
+            account.add_inflight()
+            occupied = True
+        except Exception:
+            occupied = False
+    return account, occupied
 
 
 def _short_error_cooldown_wait(realm, model, exclude=None):
@@ -11297,7 +11355,11 @@ class Handler(BaseHTTPRequestHandler):
 
         last_rotated = None
         for _ in range(total_solo + 2):
-            account = _pick_account_for_solo(
+            # pick_and_occupy selects the account AND takes its inflight slot
+            # under one pool lock. Picking first and occupying afterwards left
+            # a window where two concurrent requests both selected the same
+            # account and both hit the same upstream rate limit.
+            account, slot_taken = _pick_and_occupy_for_solo(
                 "cn", model=solo_model_key, session_key=session_key,
                 exclude=tried_solo)
             if account is None:
@@ -11321,16 +11383,6 @@ class Handler(BaseHTTPRequestHandler):
                     % (uid[:8], solo_model_key), level="WARN", tag="chat")
                 break
             tried_solo.add(uid)
-            # Take an inflight slot for the whole request (the raw path does
-            # the same through trae_hold_slot). Without it max_inflight never
-            # applied to SOLO and one account could absorb unlimited
-            # concurrent requests.
-            slot_taken = False
-            try:
-                account.add_inflight()
-                slot_taken = True
-            except Exception:
-                slot_taken = False
             try:
                 return _solo_attempt(account)
             except _SoloRotate as rotate:
@@ -11367,7 +11419,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(400, str(exc), "invalid_request_error")
         except Exception as exc:
             record_error(model, 502, str(exc)[:200],
-                         elapsed_ms=int((time.monotonic()-started)*1000))
+                         elapsed_ms=int((time.monotonic()-started)*1000),
+                         account=account.uid, key_id=self._key_id_for_usage(),
+                         request_id=request_id)
             return self._error(502, "Trae SOLO upstream failed: %s" % exc,
                                "upstream_error")
         holder = {"requested_model": model, "solo_model": solo_model_key,
@@ -11379,7 +11433,9 @@ class Handler(BaseHTTPRequestHandler):
             # cooldown never matches and the account is picked again.
             _note_provider_terminal(account, exc, solo_model_key)
             record_error(model, exc.status, exc.detail,
-                         elapsed_ms=int((time.monotonic()-started)*1000))
+                         elapsed_ms=int((time.monotonic()-started)*1000),
+                         account=account.uid, key_id=self._key_id_for_usage(),
+                         request_id=request_id)
             msg, kind = _upstream_status_message(exc)
             if isinstance(exc, ProviderRateLimit):
                 # Rate limit: cool this account and try the next one.
@@ -11402,7 +11458,9 @@ class Handler(BaseHTTPRequestHandler):
         except StopIteration:
             upstream.close()
             record_error(model, 502, "solo returned no stream frames",
-                         elapsed_ms=int((time.monotonic()-started)*1000))
+                         elapsed_ms=int((time.monotonic()-started)*1000),
+                         account=account.uid, key_id=self._key_id_for_usage(),
+                         request_id=request_id)
             return self._error(502, "Trae SOLO upstream returned no content",
                                "upstream_error")
         except TerminalProviderError as exc:
@@ -11412,13 +11470,17 @@ class Handler(BaseHTTPRequestHandler):
             upstream.close()
             status = _to_int_status(exc.status)
             record_error(model, status, exc.detail,
-                         elapsed_ms=int((time.monotonic()-started)*1000))
+                         elapsed_ms=int((time.monotonic()-started)*1000),
+                         account=account.uid, key_id=self._key_id_for_usage(),
+                         request_id=request_id)
             msg, etype = friendly_upstream_error(status, exc.detail)
             return self._error(status, msg, etype)
         except Exception as exc:
             upstream.close()
             record_error(model, 502, str(exc)[:200],
-                         elapsed_ms=int((time.monotonic()-started)*1000))
+                         elapsed_ms=int((time.monotonic()-started)*1000),
+                         account=account.uid, key_id=self._key_id_for_usage(),
+                         request_id=request_id)
             return self._error(502, "Trae SOLO upstream failed: %s" % exc,
                                "upstream_error")
 
@@ -11444,7 +11506,9 @@ class Handler(BaseHTTPRequestHandler):
             status = _to_int_status(getattr(exc, "status", 502))
             detail = getattr(exc, "detail", None) or str(exc)
             record_error(model, status, str(detail)[:200],
-                         elapsed_ms=int((time.monotonic()-started)*1000))
+                         elapsed_ms=int((time.monotonic()-started)*1000),
+                         account=account.uid, key_id=self._key_id_for_usage(),
+                         request_id=request_id)
             if isinstance(exc, TerminalProviderError):
                 _note_provider_terminal(account, exc, solo_model_key)
                 msg, etype = _upstream_status_message(exc)
@@ -11481,7 +11545,9 @@ class Handler(BaseHTTPRequestHandler):
             # account stops being sent upstream while the window lasts.
             _note_provider_terminal(account, exc, solo_model_key)
             record_error(model, exc.status, exc.detail,
-                         elapsed_ms=int((time.monotonic()-started)*1000))
+                         elapsed_ms=int((time.monotonic()-started)*1000),
+                         account=account.uid, key_id=self._key_id_for_usage(),
+                         request_id=request_id)
             msg, kind = _upstream_status_message(exc)
             if isinstance(exc, ProviderRateLimit):
                 # Rate limit: cool this account and try the next one.
@@ -11490,7 +11556,9 @@ class Handler(BaseHTTPRequestHandler):
                 "message": msg, "type": kind, "code": exc.provider_code}})
         except Exception as exc:
             record_error(model, 502, str(exc)[:200],
-                         elapsed_ms=int((time.monotonic()-started)*1000))
+                         elapsed_ms=int((time.monotonic()-started)*1000),
+                         account=account.uid, key_id=self._key_id_for_usage(),
+                         request_id=request_id)
             return self._error(502, "Trae SOLO upstream failed: %s" % exc, "upstream_error")
         # SOLO success is a real account success: clear any stale last_error
         # (e.g. an old 4023 from a bad model name) so the panel stops showing it.
