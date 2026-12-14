@@ -1487,7 +1487,14 @@ class Account(object):
         """记一次失败并给出冷却/熔断窗口（返回本次冷却秒数）。
 
         code 约定（.team/PROTOCOL.md 第六节）：1001 鉴权 / 4015 上游拒绝 /
-        4019 风控 / 4023 模型未知 / 429 限速。
+        4019 风控 / 4023 模型未知 / 429 限速 / 4011 上游限流。
+
+        4011（上游限流）是**模型级**的：同一个账号在 A 模型上被限流，不代表
+        它在 B 模型上也限流。此前 4011 没有专属分支，会掉进 else 兜底，
+        只写账号级 cooldown_until——于是选号时 ready(model) 检查的
+        model_cooldowns 永远是空的，限流账号仍会被别的模型选中继续撞墙。
+        现在 4011 同时写 model_cooldowns（模型级真相）与账号级冷却
+        （兜底：连模型名都拿不到时也能挡住这个号）。
         """
         now = _now()
         msg = _scrub_secrets(message, self)[:500]
@@ -1507,6 +1514,15 @@ class Account(object):
             seconds = window
         elif code == 429:
             window = float(cooldown if cooldown is not None else COOLDOWN_RATE)
+            self.cooldown_until = max(self.cooldown_until, now + window)
+            seconds = window
+        elif code == 4011:
+            # 上游限流：模型级 + 账号级双写。模型级让别的模型仍能用这个号，
+            # 账号级保证「模型名未知」时也不会立刻把同一个号再发上游。
+            window = float(cooldown if cooldown is not None else COOLDOWN_RATE)
+            if model:
+                self.model_cooldowns[str(model)] = max(
+                    self.model_cooldowns.get(str(model), 0.0), now + window)
             self.cooldown_until = max(self.cooldown_until, now + window)
             seconds = window
         elif code == 4023:

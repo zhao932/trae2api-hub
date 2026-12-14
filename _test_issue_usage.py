@@ -328,7 +328,14 @@ import inspect as _inspect              # noqa: E402
 import threading as _threading          # noqa: E402
 import urllib.request as _urlreq        # noqa: E402
 
-_solo_src = _inspect.getsource(P.Handler._handle_agent_solo)
+# SOLO 的记账调用点曾散在 _handle_agent_solo 内部；现在账号轮换把请求体拆到
+# _solo_attempt_stream / _solo_attempt_buffered 两个子方法里，所以要连同
+# 入口方法一起检查整条 SOLO 路径（意图不变：SOLO 必须接线 record_usage）。
+_solo_src = "\n".join([
+    _inspect.getsource(P.Handler._handle_agent_solo),
+    _inspect.getsource(P.Handler._solo_attempt_stream),
+    _inspect.getsource(P.Handler._solo_attempt_buffered),
+])
 check("9 SOLO 已接线 record_usage", "record_usage(" in _solo_src, "未接线")
 
 _orig_banned = P.is_model_banned

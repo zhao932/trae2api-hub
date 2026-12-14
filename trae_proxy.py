@@ -7367,6 +7367,50 @@ def _realm_ready_total(realm, model=None):
         return 1
 
 
+class _SoloRotate(Exception):
+    """Internal signal: this account hit a rate limit, try the next one.
+
+    Raised by the SOLO request body when the upstream refuses with 4011 so the
+    account loop can cool the offending account and pick another one, instead
+    of failing the whole client request with 429. The original provider error
+    travels along so the caller can report it if every account is exhausted.
+    """
+
+    def __init__(self, exc=None):
+        super().__init__("solo rotate: upstream rate limit")
+        self.exc = exc
+
+
+def _pick_account_for_solo(realm, model=None, session_key=None, exclude=None):
+    """Pick a CN account for the SOLO transport, mirroring the raw chat path.
+
+    The SOLO path used to call ``POOL.pick(realm=..., session_key=...)`` with
+    three defects that the raw path never had:
+
+      1. ``model`` was not passed, so ``ready(model=...)`` skipped the
+         model-level cooldown check entirely.
+      2. No ``exclude`` set and no rotation loop, so a 4011 on one account
+         ended the request instead of trying the next ready account.
+      3. No inflight slot was taken, so ``max_inflight`` was dead code for
+         SOLO and one account could absorb unlimited concurrent requests.
+
+    ``pick`` is called defensively: older test doubles and integrations
+    expose a narrower ``pick(realm=...)`` signature, so a TypeError falls
+    back to the historical call shape rather than breaking the request.
+    """
+    if not POOL:
+        return None
+    exclude = set(exclude or ())
+    try:
+        return POOL.pick(realm=realm, model=model, session_key=session_key,
+                         exclude=exclude)
+    except TypeError:
+        try:
+            return POOL.pick(realm=realm, session_key=session_key)
+        except TypeError:
+            return POOL.pick(realm=realm)
+
+
 def _short_error_cooldown_wait(realm, model, exclude=None):
     """账号级短冷却（含**预算内**的模型级频控窗）的最短剩余秒数；不适用返回 0。
 
@@ -11222,119 +11266,211 @@ class Handler(BaseHTTPRequestHandler):
         session_key = extract_session_key(getattr(self, "headers", {}), payload)
         if session_key:
             session_key = ("solo", self._key_id_for_usage(), session_key)
-        account = POOL.pick(realm="cn", session_key=session_key) if POOL else None
-        if not account:
-            return self._error(503, "no CN account available", "server_error")
         started = time.monotonic()
         request_id = uuid.uuid4().hex
+        # SOLO selection mirrors the raw chat path: the model is passed so that
+        # ready(model=...) honours model-level cooldowns, already-tried accounts
+        # are excluded so a 4011 rotates to the next ready account, and an
+        # inflight slot is taken so max_inflight actually bounds SOLO traffic.
+        solo_model_key = solo_key or model
+        total_solo = _realm_ready_total("cn", solo_model_key)
+        tried_solo = set()
+        waited_cool = False
         # Chat Completions streams incrementally; the explicit agent endpoint and
         # every other caller keep the buffered replay. Bare Handler instances
         # (self tests) have no path and therefore stay on the buffered path.
-        if payload.get("stream") and str(getattr(self, "path", "")).split("?", 1)[0] in (
-                "/v1/chat/completions", "/chat/completions"):
-            try:
-                trae_accounts.ensure_personal_account(account)
-                body = json.dumps(_solo_body(payload, solo_key or model),
-                                  ensure_ascii=False).encode("utf-8")
-                upstream = _open_solo_chat(account, body, 180)
-            except (SoloRequestError, SoloImageError) as exc:
-                return self._error(400, str(exc), "invalid_request_error")
-            except Exception as exc:
-                record_error(model, 502, str(exc)[:200],
-                             elapsed_ms=int((time.monotonic()-started)*1000))
-                return self._error(502, "Trae SOLO upstream failed: %s" % exc,
-                                   "upstream_error")
-            holder = {"requested_model": model, "solo_model": solo_key or model,
-                      "account": account}
+        solo_streaming = bool(payload.get("stream")) and \
+            str(getattr(self, "path", "")).split("?", 1)[0] in (
+                "/v1/chat/completions", "/chat/completions")
 
-            def _http_error(exc):
-                _note_provider_terminal(account, exc, model)
-                record_error(model, exc.status, exc.detail,
-                             elapsed_ms=int((time.monotonic()-started)*1000))
+        def _solo_attempt(acct):
+            """Run one SOLO request against `acct`.
+
+            Raises _SoloRotate when the upstream rate-limits this account so
+            the caller can cool it and retry with another account.
+            """
+            if solo_streaming:
+                return self._solo_attempt_stream(
+                    acct, payload, model, solo_model_key, started, request_id)
+            return self._solo_attempt_buffered(
+                acct, payload, model, solo_model_key, started, request_id)
+
+        last_rotated = None
+        for _ in range(total_solo + 2):
+            account = _pick_account_for_solo(
+                "cn", model=solo_model_key, session_key=session_key,
+                exclude=tried_solo)
+            if account is None:
+                if not waited_cool:
+                    wait = _short_error_cooldown_wait(
+                        "cn", solo_model_key, exclude=tried_solo)
+                    if wait > 0:
+                        waited_cool = True
+                        log("accounts in short error-cooldown for '%s' "
+                            "(%.1fs left) - waiting instead of failing"
+                            % (solo_model_key, wait), level="WARN", tag="chat")
+                        time.sleep(wait + 0.25)
+                        continue
+                break
+            uid = str(getattr(account, "uid", "") or "")
+            if uid and uid in tried_solo:
+                # The picker handed back an account we already tried (a pool
+                # that ignores `exclude`). Retrying it would hammer the very
+                # account the upstream just rate-limited.
+                log("account %s already tried for '%s' - stopping rotation"
+                    % (uid[:8], solo_model_key), level="WARN", tag="chat")
+                break
+            tried_solo.add(uid)
+            # Take an inflight slot for the whole request (the raw path does
+            # the same through trae_hold_slot). Without it max_inflight never
+            # applied to SOLO and one account could absorb unlimited
+            # concurrent requests.
+            slot_taken = False
+            try:
+                account.add_inflight()
+                slot_taken = True
+            except Exception:
+                slot_taken = False
+            try:
+                return _solo_attempt(account)
+            except _SoloRotate as rotate:
+                last_rotated = rotate
+                continue
+            finally:
+                if slot_taken:
+                    try:
+                        account.release_inflight()
+                    except Exception:
+                        pass
+        # Two distinct outcomes, and they must not be flattened into one:
+        #   · no account was ever usable (disabled, expired, ...) -> 503, the
+        #     historical SOLO contract for "no CN account available";
+        #   · every candidate account was rate-limited (4011) -> 429, the
+        #     upstream limit with its business code.
+        if last_rotated is not None:
+            exc = getattr(last_rotated, "exc", None)
+            if exc is not None:
                 msg, kind = _upstream_status_message(exc)
                 return self._json(exc.status, {"error": {
                     "message": msg, "type": kind, "code": exc.provider_code}})
+        return self._error(503, "no CN account available", "server_error")
 
-            def _account_usage():
-                record_usage(model, holder.get("usage"), stream=True,
-                             elapsed_ms=int((time.monotonic()-started)*1000),
-                             account=account.uid, key_id=self._key_id_for_usage(),
-                             fp=prompt_fingerprint(payload.get("messages")),
-                             request_id=request_id)
+    def _solo_attempt_stream(self, account, payload, model, solo_model_key,
+                              started, request_id):
+        """SOLO Chat Completions, incremental SSE, one account attempt."""
+        try:
+            trae_accounts.ensure_personal_account(account)
+            body = json.dumps(_solo_body(payload, solo_model_key),
+                              ensure_ascii=False).encode("utf-8")
+            upstream = _open_solo_chat(account, body, 180)
+        except (SoloRequestError, SoloImageError) as exc:
+            return self._error(400, str(exc), "invalid_request_error")
+        except Exception as exc:
+            record_error(model, 502, str(exc)[:200],
+                         elapsed_ms=int((time.monotonic()-started)*1000))
+            return self._error(502, "Trae SOLO upstream failed: %s" % exc,
+                               "upstream_error")
+        holder = {"requested_model": model, "solo_model": solo_model_key,
+                  "account": account}
 
-            frames = iter_inner_sse(upstream, holder=holder)
+        def _http_error(exc):
+            # The cooldown must be recorded under the same model key the
+            # picker uses (solo_model_key), otherwise the model-scoped
+            # cooldown never matches and the account is picked again.
+            _note_provider_terminal(account, exc, solo_model_key)
+            record_error(model, exc.status, exc.detail,
+                         elapsed_ms=int((time.monotonic()-started)*1000))
+            msg, kind = _upstream_status_message(exc)
+            if isinstance(exc, ProviderRateLimit):
+                # Rate limit: cool this account and try the next one.
+                raise _SoloRotate(exc)
+            return self._json(exc.status, {"error": {
+                "message": msg, "type": kind, "code": exc.provider_code}})
+
+        def _account_usage():
+            record_usage(model, holder.get("usage"), stream=True,
+                         elapsed_ms=int((time.monotonic()-started)*1000),
+                         account=account.uid, key_id=self._key_id_for_usage(),
+                         fp=prompt_fingerprint(payload.get("messages")),
+                         request_id=request_id)
+
+        frames = iter_inner_sse(upstream, holder=holder)
+        try:
+            # No SSE headers before the first upstream chunk: a first-frame
+            # failure must keep its HTTP status and business code.
+            first = next(frames)
+        except StopIteration:
+            upstream.close()
+            record_error(model, 502, "solo returned no stream frames",
+                         elapsed_ms=int((time.monotonic()-started)*1000))
+            return self._error(502, "Trae SOLO upstream returned no content",
+                               "upstream_error")
+        except TerminalProviderError as exc:
+            upstream.close()
+            return _http_error(exc)
+        except UpstreamStatus as exc:
+            upstream.close()
+            status = _to_int_status(exc.status)
+            record_error(model, status, exc.detail,
+                         elapsed_ms=int((time.monotonic()-started)*1000))
+            msg, etype = friendly_upstream_error(status, exc.detail)
+            return self._error(status, msg, etype)
+        except Exception as exc:
+            upstream.close()
+            record_error(model, 502, str(exc)[:200],
+                         elapsed_ms=int((time.monotonic()-started)*1000))
+            return self._error(502, "Trae SOLO upstream failed: %s" % exc,
+                               "upstream_error")
+
+        def _chained():
+            yield first
+            for frame in frames:
+                yield frame
+
+        begun = False
+        try:
+            self._sse_begin()
+            begun = True
+            for frame in sse_with_heartbeat(_chained(), self._sse_write):
+                self._sse_write(frame)
+            self._sse_write(b"data: [DONE]\n\n")
+            _account_usage()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            # Client went away; tokens already produced upstream are still
+            # accounted for, like the raw chat path. Never counted twice.
+            self.close_connection = True
+            _account_usage()
+        except Exception as exc:
+            status = _to_int_status(getattr(exc, "status", 502))
+            detail = getattr(exc, "detail", None) or str(exc)
+            record_error(model, status, str(detail)[:200],
+                         elapsed_ms=int((time.monotonic()-started)*1000))
+            if isinstance(exc, TerminalProviderError):
+                _note_provider_terminal(account, exc, solo_model_key)
+                msg, etype = _upstream_status_message(exc)
+                code = exc.provider_code
+            elif isinstance(exc, UpstreamStatus):
+                msg, etype = friendly_upstream_error(status, detail)
+                code = status
+            else:
+                msg, etype, code = ("Trae SOLO upstream failed: %s" % exc,
+                                    "upstream_error", status)
             try:
-                # No SSE headers before the first upstream chunk: a first-frame
-                # failure must keep its HTTP status and business code.
-                first = next(frames)
-            except StopIteration:
-                upstream.close()
-                record_error(model, 502, "solo returned no stream frames",
-                             elapsed_ms=int((time.monotonic()-started)*1000))
-                return self._error(502, "Trae SOLO upstream returned no content",
-                                   "upstream_error")
-            except TerminalProviderError as exc:
-                upstream.close()
-                return _http_error(exc)
-            except UpstreamStatus as exc:
-                upstream.close()
-                status = _to_int_status(exc.status)
-                record_error(model, status, exc.detail,
-                             elapsed_ms=int((time.monotonic()-started)*1000))
-                msg, etype = friendly_upstream_error(status, exc.detail)
-                return self._error(status, msg, etype)
-            except Exception as exc:
-                upstream.close()
-                record_error(model, 502, str(exc)[:200],
-                             elapsed_ms=int((time.monotonic()-started)*1000))
-                return self._error(502, "Trae SOLO upstream failed: %s" % exc,
-                                   "upstream_error")
-
-            def _chained():
-                yield first
-                for frame in frames:
-                    yield frame
-
-            begun = False
-            try:
-                self._sse_begin()
-                begun = True
-                for frame in sse_with_heartbeat(_chained(), self._sse_write):
-                    self._sse_write(frame)
+                self._sse_write(("data: " + json.dumps({"error": {
+                    "message": msg, "type": etype, "code": code}},
+                    ensure_ascii=False) + "\n\n").encode("utf-8"))
                 self._sse_write(b"data: [DONE]\n\n")
-                _account_usage()
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-                # Client went away; tokens already produced upstream are still
-                # accounted for, like the raw chat path. Never counted twice.
                 self.close_connection = True
-                _account_usage()
-            except Exception as exc:
-                status = _to_int_status(getattr(exc, "status", 502))
-                detail = getattr(exc, "detail", None) or str(exc)
-                record_error(model, status, str(detail)[:200],
-                             elapsed_ms=int((time.monotonic()-started)*1000))
-                if isinstance(exc, TerminalProviderError):
-                    _note_provider_terminal(account, exc, model)
-                    msg, etype = _upstream_status_message(exc)
-                    code = exc.provider_code
-                elif isinstance(exc, UpstreamStatus):
-                    msg, etype = friendly_upstream_error(status, detail)
-                    code = status
-                else:
-                    msg, etype, code = ("Trae SOLO upstream failed: %s" % exc,
-                                        "upstream_error", status)
-                try:
-                    self._sse_write(("data: " + json.dumps({"error": {
-                        "message": msg, "type": etype, "code": code}},
-                        ensure_ascii=False) + "\n\n").encode("utf-8"))
-                    self._sse_write(b"data: [DONE]\n\n")
-                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-                    self.close_connection = True
-            finally:
-                upstream.close()
-                if begun and not self.close_connection:
-                    self._sse_end()
-            return
+        finally:
+            upstream.close()
+            if begun and not self.close_connection:
+                self._sse_end()
+        return
+
+    def _solo_attempt_buffered(self, account, payload, model, solo_model_key,
+                               started, request_id):
+        """SOLO buffered replay (agent endpoint and non-streaming calls)."""
         try:
             result = trae_solo_chat(account, {**payload, "model": model})
         except (SoloRequestError, SoloImageError) as exc:
@@ -11343,10 +11479,13 @@ class Handler(BaseHTTPRequestHandler):
             # 4008 quota / 4011 rate limit / 4015/4019 risk keep their business code
             # and HTTP class instead of being flattened into a generic 502, and the
             # account stops being sent upstream while the window lasts.
-            _note_provider_terminal(account, exc, model)
+            _note_provider_terminal(account, exc, solo_model_key)
             record_error(model, exc.status, exc.detail,
                          elapsed_ms=int((time.monotonic()-started)*1000))
             msg, kind = _upstream_status_message(exc)
+            if isinstance(exc, ProviderRateLimit):
+                # Rate limit: cool this account and try the next one.
+                raise _SoloRotate(exc)
             return self._json(exc.status, {"error": {
                 "message": msg, "type": kind, "code": exc.provider_code}})
         except Exception as exc:
@@ -11357,7 +11496,12 @@ class Handler(BaseHTTPRequestHandler):
         # (e.g. an old 4023 from a bad model name) so the panel stops showing it.
         note_ok = getattr(account, "note_success", None)
         if callable(note_ok):
-            note_ok(model=model)
+            # Clear the cooldown under both keys: the limiter is recorded
+            # under solo_model_key (what the picker matches on) while the
+            # caller may still use the display name.
+            note_ok(model=solo_model_key)
+            if model != solo_model_key:
+                note_ok(model=model)
         effort_requested = requested_effort(payload)
         effort_sent = normalize_reasoning_effort(
             effort_requested, catalog_meta_for(model, "cn"))[0]
