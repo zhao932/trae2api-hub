@@ -6536,15 +6536,18 @@ def _open_solo_chat(account, body_bytes, timeout):
     if not token:
         raise RuntimeError("account access token is empty")
     uid = str(getattr(account, "uid", "") or "").strip()
-    extra = getattr(account, "extra", None) or {}
     try:
         import trae_fingerprint as _fp
-        _fallback_dev = _fp.trae_device_id(uid)
-        _fallback_mid = _fp.trae_machine_id(uid)
+        _derived_dev = _fp.trae_device_id(uid)
+        _derived_mid = _fp.trae_machine_id(uid)
     except Exception:
-        _fallback_dev, _fallback_mid = uid, ""
-    dev = str(extra.get("device_id") or os.environ.get("TRAE_DEVICE_ID") or _fallback_dev).strip()
-    mid = str(extra.get("machine_id") or os.environ.get("TRAE_MACHINE_ID") or _fallback_mid).strip()
+        _derived_dev, _derived_mid = uid, ""
+    # SOLO 通道必须使用与签到同源的 UID 派生设备身份。OAuth 登录时随机生成的
+    # 16 位 device_id 会被 llm_utils_chat 判为异常设备直接返回 4011（即便积分
+    # 充足、同账号 raw 通道正常）。这里不再读取 extra.device_id/machine_id，
+    # 仅保留显式环境变量覆盖。
+    dev = str(os.environ.get("TRAE_DEVICE_ID") or _derived_dev).strip()
+    mid = str(os.environ.get("TRAE_MACHINE_ID") or _derived_mid).strip()
     headers = {
         "Accept": "text/event-stream",
         "Content-Type": "application/json",
@@ -9978,10 +9981,14 @@ def test_account_live(account, model=None):
                 "reply": reply[:80], "usage": usage}
     except TerminalProviderError as exc:
         # Risk was noted by open_upstream (raw) or the SOLO branch above.
-        return {"ok": False, "uid": account.uid, "model": model,
-                "transport": transport, "status": exc.status,
-                "code": exc.provider_code, "error": exc.detail,
-                "elapsed_ms": int((time.time() - started) * 1000)}
+        result = {"ok": False, "uid": account.uid, "model": model,
+                  "transport": transport, "status": exc.status,
+                  "code": exc.provider_code, "error": exc.detail,
+                  "elapsed_ms": int((time.time() - started) * 1000)}
+        if isinstance(exc, ProviderRateLimit):
+            result["hint"] = ("上游限流 4011（账号今日对话额度或设备身份被限）；"
+                              "稍后重试，若持续失败可尝试重新登录刷新设备身份")
+        return result
     except (SoloRequestError, SoloImageError) as exc:
         return {"ok": False, "uid": account.uid, "model": model,
                 "transport": transport, "status": 400, "error": str(exc),
