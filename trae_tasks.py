@@ -46,6 +46,10 @@ try:                                    # 账号层是运行期依赖；缺失�
     import trae_accounts
 except Exception:                       # pragma: no cover - 防御半成品仓库
     trae_accounts = None
+try:
+    import trae_credits
+except Exception:                       # pragma: no cover
+    trae_credits = None
 
 # ---------------------------------------------------------------------------
 # 常量与落盘位置
@@ -1685,6 +1689,15 @@ def task_usage_refresh(pool=None, accounts=None, trigger="manual", realm=None,
         persist_ent = (raw_entitlement
                        if isinstance(raw_entitlement, dict) and raw_entitlement
                        else None)
+        old_used = None
+        old_updated = 0
+        try:
+            old_view = trae_accounts.Account._credit_view(account)
+            if isinstance(old_view, dict):
+                old_used = old_view.get("used")
+            old_updated = getattr(account, "usage_updated_at", 0) or 0
+        except Exception:
+            pass
         if callable(setter) and (persist_usage or persist_ent):
             if persist_ent and not _entitlement_has_snapshot(persist_ent):
                 persist_ent = None
@@ -1692,6 +1705,12 @@ def task_usage_refresh(pool=None, accounts=None, trigger="manual", realm=None,
                 try:
                     setter(usage=persist_usage, entitlement=persist_ent,
                            persist=True)
+                    if persist_ent and trae_credits is not None:
+                        new_view = trae_accounts.Account._credit_view(account)
+                        trae_credits.record_snapshot(
+                            usage_dir(), _uid_of(account),
+                            new_view.get("used") if isinstance(new_view, dict) else None,
+                            previous_consumed=old_used, previous_ts=old_updated)
                 except Exception as exc:
                     errors.append("set_usage: %s" % _scrub(exc, 160))
         snapshot = {

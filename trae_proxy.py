@@ -69,6 +69,7 @@ import trae_activity
 import trae_pricing
 import trae_cache
 import trae_stats
+import trae_credits
 
 I18N_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "i18n")
 I18N_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,31}\.json$")
@@ -1110,6 +1111,12 @@ def record_usage(model, usage, stream=None, elapsed_ms=None, ttft_ms=None,
     except Exception:
         pass
     try:
+        refresher = CREDITS_USAGE_REFRESHER
+        if account and refresher is not None:
+            refresher.note_usage(account)
+    except Exception:
+        pass
+    try:
         t_tokens = fields.get("total_tokens", 0)
         dur = " %dms" % elapsed_ms if elapsed_ms is not None else ""
         acc_tag = " acct=%s" % account[:8] if account else ""
@@ -1622,6 +1629,72 @@ def recent_usage(limit=100, realm=None, page=1):
 
 
 POOL = None
+
+
+class CreditsUsageRefresher(object):
+    """用对话成功事件触发的余额刷新器（节流、串行、不阻塞请求）。"""
+
+    def __init__(self, interval=60.0):
+        try:
+            self.interval = max(5.0, float(interval or 60.0))
+        except (TypeError, ValueError):
+            self.interval = 60.0
+        self._lock = threading.Lock()
+        self._wake = threading.Event()
+        self._pending = {}
+        self._last_attempt = {}
+        self._stopped = False
+        self._thread = threading.Thread(target=self._run,
+                                        name="trae-credits-refresher",
+                                        daemon=True)
+
+    def start(self):
+        if not self._thread.is_alive():
+            self._thread.start()
+
+    def stop(self):
+        self._stopped = True
+        self._wake.set()
+
+    def note_usage(self, uid):
+        uid = str(uid or "").strip()
+        if not uid or self._stopped:
+            return
+        now = time.time()
+        with self._lock:
+            if now - self._last_attempt.get(uid, 0.0) < self.interval:
+                return
+            self._pending[uid] = now
+        self._wake.set()
+
+    def _run(self):
+        while not self._stopped:
+            self._wake.wait(2.0)
+            self._wake.clear()
+            with self._lock:
+                pending = dict(self._pending)
+                self._pending.clear()
+            for uid in pending:
+                if self._stopped:
+                    return
+                account = POOL.get(uid) if POOL else None
+                if account is None:
+                    continue
+                now = time.time()
+                with self._lock:
+                    last = self._last_attempt.get(uid, 0.0)
+                    if now - last < self.interval:
+                        continue
+                    self._last_attempt[uid] = now
+                try:
+                    _refresh_account_entitlement_bg(account)
+                except Exception as exc:
+                    with self._lock:
+                        self._last_attempt[uid] = now + min(self.interval * 4, 600.0)
+                    log("credits refresh failed acct=%s: %s"
+                        % (uid[:8], str(exc)[:160]), level="WARN", tag="credits")
+
+
 # issue #43：使用驱动的余额刷新器（main() 里创建；单测/CLI 场景保持 None）
 CREDITS_USAGE_REFRESHER = None
 SCHEDULER = None
@@ -1705,6 +1778,9 @@ def account_fetch_credits(account):
     """
     errors = []
     raw_usage = raw_ent = None
+    old_view = account_credit_view(account)
+    old_used = old_view.get("used") if isinstance(old_view, dict) else None
+    old_updated = getattr(account, "usage_updated_at", 0) or 0
     client = _trae_client
     if client is not None:
         fn = getattr(client, "fetch_usage", None)
@@ -1741,6 +1817,13 @@ def account_fetch_credits(account):
     except Exception as exc:
         errors.append("save: %s" % str(exc)[:160])
     view = account_credit_view(account)
+    try:
+        trae_credits.record_snapshot(
+            USAGE_DIR, getattr(account, "uid", ""),
+            view.get("used") if isinstance(view, dict) else None,
+            previous_consumed=old_used, previous_ts=old_updated)
+    except Exception:
+        pass
     ok = bool(raw_usage or raw_ent
               or (view and (view.get("checkin") or view.get("plan"))))
     return {"ok": ok, "credits": view, "usage": account.usage,
@@ -1820,6 +1903,178 @@ _byacct_lock = threading.Lock()
 # P1-3 收尾：按 key 聚合用**同形状**的缓存（同 key 口径：解析后的窗口边界）
 _bykey_cache = {}
 _bykey_lock = threading.Lock()
+
+
+def _refresh_account_entitlement_bg(account):
+    """后台刷新一个账号的权益快照（余额/已用积分），不碰 last_error。"""
+    client = _trae_client
+    fn = getattr(client, "fetch_entitlement", None) if client is not None else None
+    if not callable(fn):
+        return False
+    raw = fn(account, realm=getattr(account, "realm", None))
+    if not isinstance(raw, dict) or not _raw_entitlement_usable(raw):
+        return False
+    old_view = account_credit_view(account)
+    old_used = old_view.get("used") if isinstance(old_view, dict) else None
+    old_ts = getattr(account, "usage_updated_at", 0) or 0
+    now = time.time()
+    lock = getattr(account, "_lock", None)
+    if lock is not None:
+        with lock:
+            account.entitlement = raw
+            account.usage_updated_at = now
+            account.save()
+    else:
+        account.entitlement = raw
+        account.usage_updated_at = now
+        account.save()
+    new_view = account_credit_view(account)
+    try:
+        trae_credits.record_snapshot(
+            USAGE_DIR, getattr(account, "uid", ""),
+            new_view.get("used") if isinstance(new_view, dict) else None,
+            previous_consumed=old_used, previous_ts=old_ts, now=now)
+    except Exception:
+        pass
+    return True
+
+
+def credits_usage_report():
+    targets = []
+    for account in (POOL.accounts if POOL else []):
+        targets.append({
+            "uid": getattr(account, "uid", "") or "",
+            "nickname": account_label(account),
+            "realm": getattr(account, "realm", "") or "",
+        })
+    try:
+        return trae_credits.report(USAGE_DIR, targets)
+    except Exception as exc:
+        log("credit usage report failed: %s" % exc, level="WARN", tag="credits")
+        return {"ok": True, "total": 0.0, "peak": 0.0, "peak_date": "",
+                "daily": [], "days": [], "accounts": targets}
+
+
+def credits_grants_view():
+    """从 entitlement 的权益包列表生成「积分包与获取记录」。"""
+    rows = []
+    for account in (POOL.accounts if POOL else []):
+        name = account_label(account)
+        ent = getattr(account, "entitlement", None)
+        if not isinstance(ent, dict):
+            continue
+        eu = ent.get("ent_usage") if isinstance(ent.get("ent_usage"), dict) else ent
+        packs = eu.get("user_entitlement_pack_list") if isinstance(eu, dict) else None
+        for pack in packs or []:
+            if not isinstance(pack, dict):
+                continue
+            base = pack.get("entitlement_base_info") if isinstance(pack.get("entitlement_base_info"), dict) else {}
+            quota = base.get("quota") if isinstance(base.get("quota"), dict) else {}
+            if not quota and isinstance(pack.get("quota"), dict):
+                quota = pack["quota"]
+            try:
+                size = float(quota.get("credits_limit") or 0)
+            except (TypeError, ValueError):
+                size = 0.0
+            if size <= 0:
+                continue
+            usage = pack.get("usage") if isinstance(pack.get("usage"), dict) else {}
+            try:
+                used = float(usage.get("credits_amount") or 0)
+            except (TypeError, ValueError):
+                used = 0.0
+            remain = max(0.0, size - used)
+            rows.append({
+                "account": name,
+                "uid": getattr(account, "uid", "") or "",
+                "name": str(pack.get("display_desc") or pack.get("group_name")
+                            or base.get("name") or "资源包"),
+                "size": round(size, 2),
+                "remain": round(remain, 2),
+                "used": round(used, 2),
+                "expires_at": int(pack.get("expire_time") or base.get("end_time") or 0),
+            })
+    return {
+        "ok": True,
+        "rows": rows,
+        "count": len(rows),
+        "summary": {
+            "count": len(rows),
+            "remain": round(sum(r["remain"] for r in rows), 2),
+            "size": round(sum(r["size"] for r in rows), 2),
+        },
+    }
+
+
+def usage_remaining_view():
+    """用量洞察的「剩余用量估算」：余额 + 近 24h token/积分外推。"""
+    since = time.time() - 86400
+    tokens_by_acct = {}
+    try:
+        for row in _iter_usage_rows_since(since):
+            if row.get("error"):
+                continue
+            uid = str(row.get("account") or "")
+            if not uid:
+                continue
+            try:
+                tokens_by_acct[uid] = tokens_by_acct.get(uid, 0) + int(row.get("total_tokens") or 0)
+            except (TypeError, ValueError):
+                pass
+    except Exception:
+        pass
+    today = time.strftime("%Y-%m-%d")
+    rows = []
+    days = []
+    for account in (POOL.accounts if POOL else []):
+        uid = getattr(account, "uid", "") or ""
+        view = account_credit_view(account) or {}
+        remain = view.get("remain") if isinstance(view, dict) else None
+        daily = trae_credits.account_days(USAGE_DIR, uid)
+        used_credit = float(daily.get(today) or 0.0)
+        days_left = None
+        if isinstance(remain, (int, float)) and not isinstance(remain, bool) and used_credit > 0:
+            days_left = round(max(0.0, float(remain)) / used_credit, 1)
+            days.append(days_left)
+        rows.append({
+            "account": account_label(account),
+            "uid": uid,
+            "remain": remain,
+            "unlimited": False,
+            "used_24h_credit": round(used_credit, 2),
+            "used_24h_tokens": int(tokens_by_acct.get(uid, 0)),
+            "days_left": days_left,
+        })
+    return {
+        "ok": True,
+        "rows": rows,
+        "days_left": min(days) if days else None,
+        "daily_rate": 0,
+        "active_accounts": len(rows),
+    }
+
+
+def accounts_activity_view(limit=200):
+    rows = trae_activity.recent(USAGE_DIR, limit=limit)
+    ok = sum(1 for r in rows if r.get("ok"))
+    failed = sum(1 for r in rows if not r.get("ok"))
+    earned = 0
+    for row in rows:
+        if not row.get("ok"):
+            continue
+        try:
+            value = float(row.get("amount") or 0)
+        except (TypeError, ValueError):
+            value = 0.0
+        if value > 0:
+            earned += value
+    return {
+        "ok": True,
+        "rows": rows,
+        "count": len(rows),
+        "summary": {"ok": ok, "failed": failed,
+                    "earned_credits": round(earned, 2)},
+    }
 
 
 def credits_summary():
@@ -10471,17 +10726,47 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, trae_stats.cached_usage_report("stats",
                 range=req_range, since=req_since, until=req_until))
         if path == "/pricing":
-            return self._json(200, {"prices": trae_pricing.DEFAULT_PRICES, "overrides": {}})
+            try:
+                doc = trae_pricing.load_pricing()
+                models = doc.get("models") if isinstance(doc, dict) else {}
+                table = {}
+                for key, entry in (models or {}).items():
+                    if not isinstance(entry, dict):
+                        continue
+                    flat = entry.get("flat") or {}
+                    table[key] = {
+                        "in": flat.get("input_cache_miss"),
+                        "cached": flat.get("input_cache_hit"),
+                        "out": flat.get("output"),
+                        "or_id": entry.get("or_id"),
+                        "exact": entry.get("exact", True),
+                    }
+            except Exception:
+                table = {}
+            unpriced = []
+            try:
+                realm = CURRENT_REALM
+                seen = set()
+                for mid, _meta in fetch_models(realm):
+                    if mid not in seen and not trae_pricing.entry_for(mid):
+                        seen.add(mid)
+                        unpriced.append(mid)
+            except Exception:
+                unpriced = []
+            return self._json(200, {"table": table, "unpriced": unpriced,
+                                    "prices": table, "overrides": {}})
         if path == "/usage/remaining":
-            return self._json(200, {"ok": True, "days_left": None, "daily_rate": 0, "active_accounts": len(POOL.accounts) if POOL else 0})
+            return self._json(200, usage_remaining_view())
         if path == "/accounts/activity":
-            limit = int((query.get("limit") or ["200"])[0]) if query.get("limit") else 200
-            rows = trae_activity.recent(USAGE_DIR, limit=limit)
-            return self._json(200, {"ok": True, "rows": rows, "count": len(rows)})
+            try:
+                limit = int((query.get("limit") or ["200"])[0])
+            except (TypeError, ValueError):
+                limit = 200
+            return self._json(200, accounts_activity_view(limit=limit))
         if path == "/accounts/credits/grants":
-            return self._json(200, {"ok": True, "rows": [], "count": 0})
+            return self._json(200, credits_grants_view())
         if path == "/accounts/credits/usage":
-            return self._json(200, {"ok": True, "total": 0.0, "peak": 0.0, "days": []})
+            return self._json(200, credits_usage_report())
         if path == "/update/plan":
             return self._json(200, {"ok": True, "can_apply": False, "current": VERSION, "latest": VERSION, "apply_blocked_reasons": ["请在终端或使用 git pull 更新"]})
         if path == "/agents/template":
@@ -13044,10 +13329,12 @@ def main():
                             free_models=free_model_names(CURRENT_REALM))
     except Exception as exc:
         log("quota limits apply failed at startup: %s" % exc, level="WARN")
-    # 余额/用量刷新已并入账号域（pool.note_usage / pool.refresh_due），
-    # 网关侧不再持有独立刷新线程（账号契约重构后 CreditsUsageRefresher 已删除）。
+    # 用法驱动的余额刷新：成功对话后只打标，后台线程按间隔节流拉取权益快照，
+    # 这样官方账本的已用/剩余积分能跟上当天消耗，而不是只在 09:21 两次巡检更新。
     global CREDITS_USAGE_REFRESHER
-    CREDITS_USAGE_REFRESHER = None
+    CREDITS_USAGE_REFRESHER = CreditsUsageRefresher(
+        interval=os.environ.get("TRAE_CREDITS_REFRESH_INTERVAL") or 60)
+    CREDITS_USAGE_REFRESHER.start()
     from trae_scheduler import Scheduler
     SCHEDULER = Scheduler(POOL)
     SCHEDULER.start()
