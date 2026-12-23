@@ -27,6 +27,7 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
+import trae_activity
 import trae_accounts
 import trae_client
 import trae_scheduler
@@ -363,6 +364,35 @@ class DailyCheckinPacingTests(Issue6TestBase):
         self.assertFalse(result["ok"])
         self.assertFalse(result["checked_in"])
         self.assertEqual(result["earned_credit"], 0)
+
+    def test_claim_reports_fixed_reward_when_credits_does_not_accumulate(self):
+        account = trae_accounts.Account({"uid": "fixture", "realm": "cn", "token": "fake"})
+        with mock.patch.object(trae_client, "request_json", side_effect=[
+                {"checked_in": False, "credits": 50}, {"code": 0},
+                {"checked_in": True, "credits": 50}]):
+            result = trae_client.claim_checkin(account, attempts=1)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["earned_credit"], 50)
+        self.assertEqual(result["credits"], 50)
+
+    def test_successful_checkin_records_activity_history(self):
+        account = FakeAccount("cn1")
+        client = FakeClient(result={
+            "ok": True, "already": False, "checked_in": True,
+            "credits": 50, "earned_credit": 50, "message": "签到成功（积分 50）",
+        })
+        with mock.patch.object(trae_tasks, "_client_module", lambda: client):
+            result = trae_tasks.task_daily_checkin(
+                accounts=[account], pacing=self.make_pacing(interval=0, jitter=0)[0],
+                trigger="test")
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["stats"]["earned_credit"], 50)
+        rows = trae_activity.recent(trae_tasks.usage_dir(), limit=10)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["kind"], "checkin")
+        self.assertTrue(rows[0]["ok"])
+        self.assertEqual(rows[0]["amount"], 50)
+        self.assertIn("签到成功", rows[0]["detail"])
 
     def test_batch_daily_checkin_uses_pacing(self):
         accounts = [FakeAccount("cn1"), FakeAccount("cn2"),

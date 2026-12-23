@@ -1528,6 +1528,13 @@ def claim_checkin(account, realm=None, timeout=30, confirm_delay=None, attempts=
     after_credits = int(after.get("credits") or 0)
     earned = max(0, after_credits - before_credits)
     checked = after.get("checked_in")
+    # Current upstream reports the day's reward in `credits` (e.g. 50) rather
+    # than a cumulative counter, so before/after are equal on a real claim.
+    # When the claim flipped checked_in without a visible delta, that reported
+    # amount IS the credit actually granted; keep the old delta behaviour for
+    # upstreams/tests that still return an increasing counter.
+    if earned == 0 and checked is True and after_credits > 0:
+        earned = after_credits
     ok = checked is True and (not isinstance(raw, dict) or raw.get("code") in (0, None))
     return {"ok": ok, "checked_in": checked if isinstance(checked, bool) else None,
             "observed_at": observed_at,

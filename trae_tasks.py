@@ -50,6 +50,10 @@ try:
     import trae_credits
 except Exception:                       # pragma: no cover
     trae_credits = None
+try:
+    import trae_activity
+except Exception:                       # pragma: no cover
+    trae_activity = None
 
 # ---------------------------------------------------------------------------
 # 常量与落盘位置
@@ -437,6 +441,19 @@ def _store_checkin_result(account, result, observed_at, logs):
             account, result, result.get("observed_at", observed_at))
     except Exception as exc:
         logs.append("! [%s] 签到状态保存失败：%s" % (_name_of(account), _scrub(exc, 160)))
+    # 面板的「签到 / 领取流水」只读 usage/activity.jsonl；此前没有写入方，
+    # 流水与「累计积分」永远为空。签到结果统一在这里落一条事件。
+    try:
+        if trae_activity is not None:
+            trae_activity.record(
+                usage_dir(), "checkin", bool(result.get("ok")),
+                uid=getattr(account, "uid", "") or "",
+                nickname=_name_of(account),
+                realm=str(getattr(account, "realm", "cn") or ""),
+                detail=str(result.get("message") or ""),
+                amount=int(result.get("earned_credit") or 0))
+    except Exception:
+        pass
 
 
 def _refresh_token(account):
