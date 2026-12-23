@@ -19,6 +19,108 @@
 - `test_issue_solo_4011.py` 扩到 16 项：4011 换号、被限流账号被冷却且不再重试、全部账号限流时保留 4011 业务码、无可用账号仍是 503、模型级冷却生效、并发槽在成功/限流/失败三条路径都被释放、失败行归属到账号、并发选号不越过 `max_inflight`。
 - 本地完整回归（核心 253、单元 180、用量 64、HTTP 112、SOLO 52、打包 72、面板 55）全部通过。
 
+## [1.14.1] - 2026-12-22
+
+### 修复 #39：设备绑定成功后 agent-v3 仍持续 4011
+
+- **根因（已真机复现）**：agent-v3 `create_agent_task` 的 `conversation_id` 由 `session_scope + 显式会话/首条 user 文本` 确定性派生。一旦某个 `conversation_id` 在上游被卡住（请求中途断开、任务未正常收尾、或 keyless 调用时 scope 为空导致同一句测试消息永久映射到同一个 id），该会话之后发往任何账号的 `create_agent_task` 都会返回 `event:error code=4011`，与设备绑定、账号余额、设备号形状均无关。
+  - 实测：同一账号、同一请求体，`conversation_id=695be9c9-…`（空 scope 派生）持续 4011；换一个新 scope 派生出的 `conversation_id` 立即返回 `OK`。
+- **修复：4011 前自动换会话 id 重试一次**：
+  - `trae_proxy.py` 新增 `_AGENT_V3_CONV_SALTS` 会话盐表与 `_agent_v3_effective_scope()` / `_rotate_agent_v3_conversation()`；`_build_agent_v3_body()` 用加盐后的 scope 派生 `conversation_id`。
+  - 流式路径在收到首帧前的 `ProviderRateLimit`（agent-v3 `event:error 4011`）时：轮换该会话的盐 → 用新的 `conversation_id` 对同一账号重试一次；只有重试仍失败才冷却账号并返回 429。缓冲路径 `_trae_agent_v3_chat` 同样重试一次。HTTP 层 4011 至少轮换会话盐，下一次请求直接使用新 id。
+  - 实测：空 scope 的“中毒”会话首轮 4011 → 自动轮换 → 同一请求返回 `OK`（日志 `agent-v3 4011 before output; rotating conversation_id and retrying`）。
+- **修复 `publicKeyPEM` 丢失（issue 指出的第二处问题）**：
+  - `trae_accounts.Account.to_desktop_dict()` 现在透传 `publicKeyPEM`；`trae_client._cn_device_material()` 额外读取 `deviceInfo.DevicePublicKey`，并在只有私钥时用 `_public_pem_from_private()` 从私钥推导公钥，不再误判缺公钥而重新生成密钥对导致 `20403 Token device not match`。
+- **说明**：旧版 OAuth 账号（16 位 device_id + 32-hex machine_id）无需重新登录；`cn_chat_device()` 仍按 #37 规则把聊天头归一化为 15 位数字 + 64 位 hex（实测绑定后 agent-v3 接受该组合）。
+
+### 验证
+
+- `test_issue_fixes.py` 新增 `Issue39StickyConversationTests`（6 项）：`publicKeyPEM` 透传、私钥推导公钥、`deviceInfo.DevicePublicKey` 回退、4011 轮换会话重试成功、连续两次 4011 继续上抛、加盐后 scope 变化。
+- 本地全量回归：核心 253、单元 399、用量 64、HTTP 115、SOLO 52、打包 67（跳过 5）、面板 57/29 全部通过。
+
+## [1.14.0] - 2026-12-22
+
+### 修复与新增
+
+- **#38 4008 配额耗尽同请求换号与余额隔离**：
+  - 会话粘性或轮转选中的账号在上游返回 `4008`（或 HTTP 429 quota）且尚未向客户端输出任何字节时，立即解绑会话亲和、记录 `quota_refused_at` 并冷却该账号（默认 1800s），在**同一次请求内**排除已失败账号并换号重试；全池均返回 `4008` 时才向客户端返回 HTTP 429 `quota_exceeded`。
+  - `Account.ready()` 在 `quota_refused_at >= usage_updated_at` 或剩余积分 `<= TRAE_LOW_CREDIT_FLOOR`（默认 `0`）时跳过该账号，避免冷却到期后 0 分号再次被选回；`status()` 新增 `exhausted`。刷新拿到新鲜官方权益快照后自动解除 `quota_refused_at`。
+  - `account_refreshable` 不再因 `ready() == False` 过滤掉 4008/冷却账号，确保耗尽号仍可手动或自动刷新余额。
+- **#37 / #34 CN 设备绑定 JWT 换票（解决 4011）**：
+  - `trae_client.py` 接入 `POST /trae/api/v3/oauth/ExchangeToken` + ECDSA P-256 `DeviceProof`（DER 签名 base64，`\n` 连接 6 段消息），优先按 `en1oxy7wnw8j9n`（SOLO_PC）与 `ono9krqynydwx5`（IDE_PC）尝试绑定；桌面导入账号优先复用本机 `Trae CN` 客户端的 `icube-dc:<holderId>` 私钥与 `telemetry.machineId`；失败时回落旧换票接口并保留生成的设备材料。
+  - `trae_fingerprint.py` 新增 `cn_chat_device()`，统一将 CN 请求头归一化为 **15 位数字 `device_id` + 64 位 hex `machine_id`**（`trae_client.py`、`trae_proxy.py`、`trae_agent_v3.py`、`trae_oauth.py`、`trae_v5.py` 共用）。
+  - `trae_accounts.py` 持久化 `device_id` / `machine_id` / `privateKeyPEM` / `publicKeyPEM` / `deviceBound` / `deviceProofUsed` 等字段。
+- **#28 积分明细列表与余额变更历史**：
+  - `trae_accounts.py` 新增 `credit_packs()` / `credit_snapshot()`，兼容 CN credits 与 INTL USD 双口径，解析 `user_entitlement_pack_list` 的总额、已用、剩余、状态（有效/已用完/已过期）与构成。
+  - `trae_proxy.py` 接入 `GET /accounts/credits/grants` 与 `GET /accounts/credits/usage` 真实数据；刷新积分时记录官方 `used` 正增量到 `usage/credit-history.jsonl` 生成日消耗趋势，累计消耗取官方 `usage_summary.consumed_amount`。
+  - `dashboard.html` 账号行新增「明细」弹窗，展示剩余/累计消耗/累计发放/最近将过期 4 卡片、利用率条、权益包筛选/搜索/排序与手动刷新。
+- **#20 接入 v5 / harness 推理通道**：
+  - 新增 `trae_v5.py`，支持 `minimax-m4`、`minimax-m3.1-flash`、`qwen-3.6-plus`、`glm-5.4` 等 10 个新模型（`/v1/chat/completions`、`/v1/agent/chat`、`/v1/responses`、`/v1/messages` 均打通；可用 `TRAE_V5_DISABLE=1` 关闭）。
+  - `trae_catalog.py` 将 v5 模型标记为 `available=true`、`catalog_only=false`、`solo_transport="v5"`；受套餐限制的模型由上游返回对应权限错误（如 Free 套餐下返回 `1005 plan:5`）。
+- **面板实时自动刷新积分**：
+  - 推理成功写账后按账号防抖后台刷新官方余额（`TRAE_CREDITS_AUTO_REFRESH` 默认 `1`，`TRAE_CREDITS_REFRESH_DELAY=1.2s`，`TRAE_CREDITS_REFRESH_MIN_INTERVAL=8s`）。
+  - `dashboard.html` 账号列表轮询间隔调整为 **5s**，打开/刷新页面或余额超过 15s 未更新时自动调用 `/accounts/credits`；切回标签页/窗口聚焦立即刷新；积分明细弹窗打开时同步实时更新。
+- **修复本地上下文预算误拦（975503 + 32768 > 1000000）**：
+  - `estimate_context_tokens()` 将内联 `data:image/...;base64,...` 按固定 `1200` tokens 估算（不再把 base64 字符串当作数十万文本 token），并将非 CJK 字符估算系数从 `0.3` 调整为 `0.25`（~4 chars/token，贴近实测 `prompt_tokens`）。
+  - `agent-v3` / `v5` 原生通道下，当估算 prompt 小于预算而客户端 `max_tokens` 输出预留使总和超出时，自动将预留夹紧到剩余预算（`clamp_reserve=True`）而非直接 400 中断；传统 SOLO/raw 通道仍保持严格拒绝语义。
+
+### 验证
+
+- 新增 `test_issue_fixes.py`（20 项）：覆盖 #38 换号/隔离/低额门槛、#37 设备号归一化与 P-256 `DeviceProof` 验签/持久化、#28 双口径积分包与变更历史、#20 v5 路由/目录/SSE 汇总、本地上下文预留夹紧与 base64 图片估算。
+- 更新 `test_issue_risk.py`（4008 换号语义；Anthropic 流式响应头发出后保持不重开）、`_test_issue_usage.py`（适配 `_handle_agent_solo_attempt`）。
+- 本地全量回归：核心 253、单元 393、用量 64、HTTP 115、SOLO 52、打包 67（跳过 5）、面板 57/29 全部通过。
+
+## [1.13.1] - 2026-12-22
+
+### 修复：缓存命中与积分消耗审计
+
+- **旧 SOLO `llm_utils_chat` 补会话/请求标识**：请求体现在带稳定的 `session_id`（API Key 作用域 + 显式会话 ID，缺省用首条 user 消息；同一对话跨轮次、工具回灌、重试保持不变）和每请求唯一的 `request_id`。此前两者都缺失，Trae 把每轮当成新对话，前缀缓存不连续且用量明细碎片化。
+- **SOLO Chat / Agent 增加前缀账号亲和**：没有显式 session id 时按前两条消息前缀 + API Key 作用域粘住同一账号（与 raw 通道一致），不再每轮在多账号间轮转导致 prompt cache 失效；显式会话 ID 仍然优先并保持按 Key 隔离。
+- **Agent v3 前缀缓存稳定性**：同一对话复用稳定的 `conversation_id`（按作用域 + 显式会话/首条用户消息派生；`session_id` 每轮新生成），`render_context.variables.current_time` 固定为当日零点（`date` 仍按当天），避免秒级动态时间出现在长 transcript 前导致整段前缀缓存失效。
+- **缓存命中解析统一**：新增 `trae_usage.py`，只从 prompt 侧字段（`prompt_cache_hit_tokens` / `cache_read_input_tokens` / `cached_tokens` / `prompt_tokens_details` 内同名字段）提取命中数；忽略 `completion_tokens_details` 中同名计数；非法/负数/布尔/小数视为未知；同一 usage 同时存在占位 0 与真实嵌套值时取最大值，不再让占位 0 覆盖真实命中。
+- **不再伪造 0% 命中**：`trae_usage_to_openai()` 在上游未报任何有效 cache 字段时不再写入 `prompt_tokens_details.cached_tokens = 0` / `cache_read_input_tokens = 0`；显式有效 0 仍按已知 0 记录。OpenAI usage、Responses `input_tokens_details`、Anthropic `cache_read_input_tokens` 与统计层口径一致。
+- **Agent v3 / SOLO 用量保留与合并**：Agent v3 `token_usage` 保留全部缓存别名（含 `cached_tokens` / `prompt_cache_hit_tokens` / `prompt_cache_miss_tokens` / 嵌套 details）、`credits`、`billable`、思考 token，并合并同一响应里多个 `token_usage` 帧而不是后帧覆盖前帧；SOLO `token_usage` 同步保留 reasoning/cache 创建/credits 等字段，流式与非流式记账一致。
+
+### 验证
+
+- 新增 `test_cache_accounting.py`（10 项）：多别名/嵌套/占位 0 覆盖/非法值/仅 completion 侧字段的缓存解析矩阵；OpenAI / Responses / Anthropic 出站命中口径；SOLO 与 Agent v3 的 `session_id` / `conversation_id` / `request_id` 稳定性及同日前缀字节稳定。
+- 本地完整回归：核心 253、单元 373、用量 64、HTTP 115、SOLO 52、打包 67、面板 57/29 全部通过。
+
+## [1.13.0] - 2026-12-21
+
+### 新增
+
+- #35：接入官方 agent-v3 通道（`POST https://api5-normal.mchost.guru/api/agent/v3/create_agent_task`），`deepseek-v4.1-flash-1214`（显示名 `DeepSeek-V4.1-Flash-1214`）默认走该通道，获得 1,000,000 上下文、128,000 最大输出、原生工具调用与图片输入。旧 SOLO `llm_utils_chat` 降级路保留（`TRAE_AGENT_V3_DISABLE=1` 可强制回退）。
+- 请求体按 Trae 客户端协议做 AES-256-GCM 加密：`key = BASE_KEY` 前 8 字节与随机 `x-request-pin` 盐异或，`x-requested-at` 作 AAD；新增纯 Python AEAD 实现（通过 NIST 向量与随机交叉校验），本地有 `cryptography`/`pycryptodome` 时自动加速。
+- 原生 MCP 工具声明：客户端的函数工具转换为 `mcp_tool_list`（`server_name: client`、`full_label: client_<name>`、`input_schema`）与 `mcp_tool_name`；上游 `run_mcp` 包装（含分片参数、`client_<name>` 标签）还原为 OpenAI `tool_calls`，支持并行与工具结果回灌。
+- 图片输入：按官方 IDE 三步流程（`get_resource_upload_url` → `PUT` 带 `Content-CRC32` → `commit_resource_upload_result`）以执行任务的同一账号上传，按 `(uid, sha256)` 缓存 `image_id`（`override_resource_id` 优先）。支持 PNG / JPEG / WebP / GIF 内联 data URL。
+- 历史图片与本轮新图隔离：只把末尾连续 `role=user` 消息段内的图片保留 `[Image #N]` 并放进 `user_input.messages` / `query`；更早轮次、assistant/tool 消息内的图片只保留文字占位 `[历史图片（早前轮次已发过，本轮未重新附上）]`，不再上传、不重传。纯文字续轮、工具结果回灌轮次均不会把旧图当新图。
+- 模板变量与字段对齐：`agent_type=function=solo_agent`、`mode_type=2`、`is_solo_mode=true`、`session_type=side_chat`、`permission_profile_id=auto_approval`、`reasoning_effort_level` 归一化（`light`/`high`/`extra_high`）、`extra={auth_token, user_scope:"marscode"}`；固定关闭 `enable_chat_memory_user_config` 与 `enable_cloud_memory_client_config`，避免大上下文被 `chat_memory` 挂起后静默 `task_completion=false`。
+- 通道接线：`/v1/chat/completions`（流式增量 / 非流式）、`/v1/agent/chat`、`/v1/responses`、`/v1/messages`（Anthropic）及账号「测试」探针均可路由到 agent-v3；`/v1/models` 中该模型展示 `context_window=1000000`、`max_output_tokens=128000`、`supports_vision=true`、`reasoning_efforts=[light, high, extra_high]`。
+- 目录快照：`deepseek-v4.1-flash-1214` 的 `max_tokens` 128000、`prompt_max_tokens` 872000、`context_window` 1000000、`max_turn` 100000、`groups` 含 `solo_agent` / `solo_agent_remote`，并标注 `solo_transport=agent_v3`。
+- 业务错误映射：agent-v3 SSE `error` 事件 4008/4011/4015/4019 保持终止类处理；4026（上下文超限）与 4000104（文档过大）映射为 HTTP 400；`task_completion=false` 且无内容时返回 502 而非空成功。
+
+### 验证
+
+- 新增 `test_agent_v3.py`（23 项：NIST GCM 向量、纯 Python 与原生后端交叉校验、请求体加密/解密、上传三步与缓存、历史/本轮图片矩阵、工具映射、SSE 文本/思考/并行工具/错误/静默失败）与 `test_agent_v3_gateway.py`（11 项：流式/非流式 OpenAI 端点、Responses/Anthropic/agent 入口、工具聚合、401 刷新后 token 重建、图片上传账号一致、错误映射）。
+- 本地完整回归：核心 253、单元 363、用量 64、HTTP 115、SOLO 52、打包 67、面板 57/29 全部通过。
+
+## [1.12.0] - 2026-12-21
+
+### 新增
+
+- #36 / #35（部分）：接入 `deepseek-v4.1-flash-1214`（显示名 `DeepSeek-V4.1-Flash-1214`），CN 目录 20 → 21 个对话模型。该模型只在 SOLO 组下发，走 `solo_agent_remote` 且请求体不带 `config_name`（带上会被上游回 4001）；兄弟模型仍按原样携带。官方 Max 的 agent-v3 `create_agent_task` 通道（1M 上下文 / 128k 输出 / 看图）不在本版本内。
+
+### 修复
+
+- #25（问题 2）：`/accounts/import` 导入或覆盖更新账号后自动拉取一次额度与订阅计划并落盘，响应新增 `creditsRefreshed`（成功刷新的 uid 列表）；新号导入后面板直接显示余额，不必再手动点刷新。单号拉取失败只记 WARN，不影响导入结果，跳过的重复账号不会重复拉取。
+- #25（问题 3）：面板总额度改读后端真实字段 `limit` / `total`（旧快照兼容 `size`），个人与共享额度合并计算；总览「总积分」同样按合并后的总额度汇总，不再只显示剩余积分。
+- #25（补充）：导入行缺少 uid 时先从 access token 的 JWT 载荷读取账号 ID（`data.id` / `uid`），WorkBuddy 导出的 `refreshToken` 驼峰字段也可识别；读不到时才回退到 token 哈希生成的合成 uid，避免拿到好 token 却因假 uid 被上游拒绝。
+
+### 验证
+
+- 本地完整回归（核心 253、单元 329、用量 64、HTTP 115、SOLO 52、打包 67、面板 57/29）与 Python 3.11 / 3.13 / 3.14 CI 通过；新增导入额度预热、JWT 派生 uid、额度字段归一化回归用例。
+
 ## [1.11.0] - 2026-12-14
 
 ### 修复

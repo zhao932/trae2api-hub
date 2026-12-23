@@ -446,7 +446,7 @@ CN 的 SOLO/Agent 模型通过纯 HTTP 通道执行：
 
 ### 已接入
 
-    /v1/chat/completions  -> 自动识别 20 个 SOLO 模型
+    /v1/chat/completions  -> 自动识别 21 个 SOLO 模型
     /v1/responses         -> 同一批国内版模型，支持 JSON 回复和流式 SSE
     /v1/agent/chat        -> 显式 Agent 入口
 
@@ -470,6 +470,57 @@ TRAE_SOLO_MAX_TOTAL_IMAGE_BYTES=25165824
     curl -X POST http://127.0.0.1:8791/v1/chat/completions \
       -H "Content-Type: application/json" \
       -d "{\"model\":\"deepseek-v4.1-flash\",\"messages\":[{\"role\":\"user\",\"content\":\"只回答好\"}]}"
+
+### Agent v3（DeepSeek-V4.1-Flash-1214 Max 通道）
+
+`deepseek-v4.1-flash-1214`（显示名 `DeepSeek-V4.1-Flash-1214`）默认走 `POST https://api5-normal.mchost.guru/api/agent/v3/create_agent_task`，不再使用 `llm_utils_chat` 降级路：
+
+- **能力**：1,000,000 上下文 / 128,000 最大输出 / 原生工具调用 / 图片输入；目录快照的 `context_window`、`max_output_tokens`、`supports_vision` 均按此声明。
+- **请求加密**：AES-256-GCM；`key = BASE_KEY` 前 8 字节与随机盐（`x-request-pin`）异或，`x-requested-at` 作为 AAD；请求体为 `base64(nonce || ciphertext || tag)`。纯 Python 实现，无额外依赖。
+- **工具**：OpenAI / Responses / Anthropic 声明的函数工具转换为 Trae `mcp_tool_list`（`server_name: client`，`full_label: client_<name>`）；上游 `run_mcp` 调用自动还原为原始工具名与参数。原生内置工具（如 `web_search`）原样透传。
+- **图片（多模态）**：只能放在 `user` 消息的 `image_url` 内联 data URI（PNG/JPEG/WebP/GIF）。网关按 `(uid, sha256)` 缓存上传结果，并只用执行任务的同一账号走官方三步上传（get_resource_upload_url → PUT 带 Content-CRC32 → commit_resource_upload_result）。
+- **本轮图片 vs 历史图片**：只把末尾连续 `role=user` 消息段内的图片视为本轮新图：保留 `[Image #N]` 标记并上传到 `user_input`。更早轮次、assistant/tool 消息中的图片只保留文字占位 `[历史图片（早前轮次已发过，本轮未重新附上）]`，不再上传、不再放进本轮 `user_input`。纯文字续轮不会重传旧图，工具结果回灌轮次同样不重传。
+- **禁用自动持久记忆**：请求固定 `enable_chat_memory_user_config=false`、`enable_cloud_memory_client_config=false`，避免大上下文时被 `obtain_context(chat_memory)` 挂起后静默 `task_completion=false`。
+
+可调环境变量：
+
+```dotenv
+TRAE_AGENT_V3_DISABLE=0            # 设为 1 时 1214 退回旧 SOLO llm_utils_chat 降级路
+TRAE_AGENT_V3_ORIGIN=https://api5-normal.mchost.guru
+TRAE_AGENT_V3_BASE_KEY=            # 32 字节 hex；默认使用内置 Trae 客户端常量
+TRAE_AGENT_V3_IDE_VERSION=3.4.38
+TRAE_AGENT_V3_IDE_VERSION_CODE=20261124
+TRAE_AGENT_V3_MAX_IMAGE_BYTES=8388608
+TRAE_AGENT_V3_MAX_TOTAL_IMAGE_BYTES=20971520
+```
+
+三个入口均支持该模型：`/v1/chat/completions`（流式增量 / 非流式）、`/v1/responses`、`/v1/messages`（Anthropic Messages），以及 `/v1/agent/chat` 与账号「测试」。旧 SOLO `llm_utils_chat` 通道继续服务其他 CN 模型；`TRAE_SOLO_MAX_IMAGE_BYTES` / `TRAE_SOLO_MAX_TOTAL_IMAGE_BYTES` 仍只作用于旧 SOLO 通道。
+
+### v5 新模型通道、设备绑定、积分明细与实时刷新（v1.14.0）
+
+- **v5 通道（#20）**：新增 `trae_v5.py`，`minimax-m4`、`minimax-m3.1-flash`、`qwen-3.6-plus`、`glm-5.4` 等 10 个新模型在 `/v1/models` 中默认标记为可用并走 v5 推理通道；套餐不包含的模型会如实返回上游错误。设置 `TRAE_V5_DISABLE=1` 可禁用。
+- **CN 设备绑定换票（#37 / #34）**：刷新 CN token 时优先走 `/trae/api/v3/oauth/ExchangeToken` + ECDSA P-256 `DeviceProof`（桌面导入账号自动复用本机 `icube-dc:<holderId>` 私钥与 `telemetry.machineId`），全链路请求头统一为 15 位数字 `device_id` + 64 位 hex `machine_id`。
+- **4008 换号与余额隔离（#38）**：未输出任何字节前遇 `4008` 自动解绑会话粘性、标记账号 `exhausted` 并同请求换号；冷却到期但未拿到新鲜正余额快照前不会重新选中。
+- **积分明细与实时刷新（#28）**：账号页提供「明细」弹窗与 `GET /accounts/credits/grants`、`GET /accounts/credits/usage` 接口（日消耗趋势落盘 `usage/credit-history.jsonl`）；面板每 5s 拉取最新账号与余额，超过 15s 自动触发一次后台刷新，推理写账后也会防抖刷新该账号官方余额。
+- **本地上下文预算估算**：`estimate_context_tokens()` 对内联 base64 图片按固定 1200 tokens 估算，非 CJK 字符按 0.25 token/char 估算；agent-v3 / v5 原生通道在 prompt 未超窗时自动夹紧客户端输出预留，避免误报 400。
+- **agent-v3 会话卡死自愈（v1.14.1，#39）**：`conversation_id` 一旦在上游被卡住，后续同 id 请求会持续返回 4011（与账号、设备绑定无关）。网关现在在首帧前遇到 4011 会自动轮换该会话的盐、换用新的 `conversation_id` 对同一账号重试一次；同时修复 `to_desktop_dict()` 丢失 `publicKeyPEM` 导致的误换设备密钥问题。
+
+相关环境变量：
+
+```dotenv
+TRAE_V5_DISABLE=0                  # 设为 1 禁用 v5 新模型通道
+TRAE_LOW_CREDIT_FLOOR=0            # 剩余积分 <= 该值时跳过选号
+TRAE_CREDITS_AUTO_REFRESH=1        # 推理成功后自动防抖刷新官方余额
+TRAE_CREDITS_REFRESH_DELAY=1.2     # 推理完成后延迟多少秒触发刷新
+TRAE_CREDITS_REFRESH_MIN_INTERVAL=8 # 单账号最小自动刷新间隔（秒）
+```
+
+### 缓存命中与积分消耗
+
+- **旧 SOLO**：请求体带稳定的 `session_id`（按 API Key + 显式会话 ID，缺省用首条 user 消息派生）和每请求唯一的 `request_id`。Trae 按 `session_id` 归组多轮用量；不带它时每轮都会被当成新对话，prompt cache 无法连续命中、用量明细也会碎成多条。
+- **账号粘性**：Chat Completions / Agent 的 SOLO 请求在没有显式 session id 时也会用前两条消息前缀做账号亲和（默认 `QD_AFFINITY_BY_PREFIX=1`），避免同一对话在多账号间轮转导致缓存失效；显式 session id 仍按 API Key 隔离。
+- **Agent v3**：同一对话复用稳定 `conversation_id`（按 API Key + 对话派生），`session_id` 每轮仍新生成；`render_context.variables.current_time` 固定为当日零点（`date` 仍随日期变化），避免秒级时间戳出现在长 transcript 之前破坏前缀缓存。
+- **命中口径**：只读 prompt 侧字段（`prompt_cache_hit_tokens` / `cache_read_input_tokens` / `cached_tokens` / `prompt_tokens_details.cached_tokens`），不把 `completion_tokens_details` 当命中；多个别名同时存在时取有效正值。上游未报缓存字段时保持「未知」（`cached_reported=false`），不伪造 0% 命中；显式的有效 0 仍记为 0。
 
 ### 跨设备 / 跨账号
 

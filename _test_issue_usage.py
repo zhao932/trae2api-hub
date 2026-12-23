@@ -329,12 +329,12 @@ import threading as _threading          # noqa: E402
 import urllib.request as _urlreq        # noqa: E402
 
 # SOLO 的记账调用点曾散在 _handle_agent_solo 内部；现在账号轮换把请求体拆到
-# _solo_attempt_stream / _solo_attempt_buffered 两个子方法里，所以要连同
+# _handle_agent_solo_attempt / _solo_run_attempt 两个子方法里，所以要连同
 # 入口方法一起检查整条 SOLO 路径（意图不变：SOLO 必须接线 record_usage）。
 _solo_src = "\n".join([
     _inspect.getsource(P.Handler._handle_agent_solo),
-    _inspect.getsource(P.Handler._solo_attempt_stream),
-    _inspect.getsource(P.Handler._solo_attempt_buffered),
+    _inspect.getsource(P.Handler._handle_agent_solo_attempt),
+    _inspect.getsource(P.Handler._solo_run_attempt),
 ])
 check("9 SOLO 已接线 record_usage", "record_usage(" in _solo_src, "未接线")
 
@@ -366,7 +366,7 @@ _orig_solo = getattr(P, "trae_solo_chat", None)
 
 # ---- 9) 成功：usage=None ----
 reset()
-P.trae_solo_chat = lambda account, payload: {
+P.trae_solo_chat = lambda account, payload, **kwargs: {
     "content": "solo-ok", "reasoning": "", "tool_calls": [],
     "finish_reason": "stop", "usage": None,      # 关键：上游没给 usage
 }
@@ -398,7 +398,7 @@ check("9 SOLO token 记 0（未知）",
 
 # ---- 10) 失败：上游抛错 ----
 reset()
-def _boom(account, payload):
+def _boom(account, payload, **kwargs):
     raise RuntimeError("solo upstream down")
 P.trae_solo_chat = _boom
 base, httpd, th = _serve()

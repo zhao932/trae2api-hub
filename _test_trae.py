@@ -794,7 +794,7 @@ def test_catalog():
     if not callable(payload_fn):
         skip("catalog_payload 快照口径", "catalog_payload 未交付（natie / task-4）")
     else:
-        for realm, expected in (("cn", 20), ("intl", 10)):
+        for realm, expected in (("cn", 21), ("intl", 10)):
             try:
                 payload = payload_fn(realm)
             except Exception as exc:               # noqa: BLE001
@@ -1315,7 +1315,7 @@ def test_solo_channel():
             real_chat = solo_chat
             try:
                 proxy.POOL = _FakePool()
-                proxy.trae_solo_chat = lambda acc, payload: {
+                proxy.trae_solo_chat = lambda acc, payload, **kwargs: {
                     "content": "", "reasoning": "",
                     "tool_calls": [{"index": 0, "id": "call_1", "type": "function",
                                     "function": {"name": "get_weather",
